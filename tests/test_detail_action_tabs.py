@@ -134,13 +134,25 @@ def test_photo_detail_tabs_keep_preview_outside_and_hide_merge(
     assert 'id="detail-adjust-reset"' in image
     assert "Look &amp; color" in image or "Look & color" in image
     assert "Fine-tune" in image
+    assert 'id="detail-photo-combine-open"' in image
+    assert "Combine images" in image
+    assert 'id="detail-photo-combine-from-library"' in text
+    assert 'id="detail-photo-combine-from-computer"' in text
+    assert 'id="detail-photo-combine-library-dialog"' in text
+    assert 'id="detail-photo-combine-search"' not in text
     assert 'id="detail-export-run"' not in image
     assert 'id="detail-export-format"' not in image
     assert 'id="detail-export-preset"' not in image
+    assert 'id="detail-export-profile"' not in image
     assert 'id="detail-export"' in export
-    assert 'id="detail-export-preset"' in export
+    assert 'id="detail-export-profile"' in export
     assert 'id="detail-export-format"' in export
+    assert 'id="detail-export-preset"' not in export
     assert 'id="detail-export-run"' in export
+    assert "Original quality" in export or "Originalqualität" in export
+    assert 'id="detail-export-dims"' in export
+    assert 'id="detail-export-print-size"' in export
+
     assert "detail-adjust-exposure" not in export
     assert "detail-adjust-reset" not in export
     assert 'id="map"' in location
@@ -165,6 +177,10 @@ def test_photo_detail_tabs_keep_preview_outside_and_hide_merge(
     assert 'min="-100"' in text
     assert 'max="100"' in text
     assert ">Helligkeit<" in german.text
+    assert "Fotos zusammenfügen" in german.text
+    assert 'id="detail-photo-combine-dialog"' in german.text
+    assert "Aus der Mediathek" in german.text
+    assert "Von diesem Computer" in german.text
 
 
 def test_flow_video_keeps_flight_switch_outside_tabs_and_merge_in_file(
@@ -229,6 +245,8 @@ def test_flow_video_keeps_flight_switch_outside_tabs_and_merge_in_file(
     assert 'name="stars"' not in share
     assert 'id="detail-export"' in export
     assert 'id="detail-export-run"' in export
+    assert 'id="detail-export-preset"' in export
+    assert 'id="detail-export-profile"' not in export
     assert 'id="detail-export-format"' not in export
     assert 'id="map"' in location
     assert "detail-adjust-exposure" not in location

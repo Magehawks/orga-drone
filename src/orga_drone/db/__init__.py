@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -141,9 +141,10 @@ CREATE TABLE IF NOT EXISTS studio_projects (
     updated_at TEXT NOT NULL
 );
 
--- Clips: media references OR generated Title Cards (Issue #26 / ADR 0009).
--- Multiple media clips may share media_path / source_media_id.
--- Title Cards have NULL media_path/identity_key and never pretend to be files.
+-- Clips: media references OR generated Title Cards / Collages
+-- (Issue #26 / ADR 0009; ADR 0038). Multiple media clips may share
+-- media_path / source_media_id. Generated items have NULL media identity
+-- and never pretend to be files.
 CREATE TABLE IF NOT EXISTS studio_clips (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES studio_projects(id) ON DELETE CASCADE,
@@ -167,8 +168,10 @@ CREATE TABLE IF NOT EXISTS studio_clips (
     subtitle_text TEXT,
     card_duration_s REAL,
     background TEXT,
+    collage_spec TEXT,
+    collage_duration_s REAL,
     added_at TEXT NOT NULL,
-    CHECK (item_kind IN ('media', 'title_card')),
+    CHECK (item_kind IN ('media', 'title_card', 'collage')),
     CHECK (
         (item_kind = 'media' AND media_path IS NOT NULL AND identity_key IS NOT NULL)
         OR (
@@ -176,6 +179,13 @@ CREATE TABLE IF NOT EXISTS studio_clips (
             AND media_path IS NULL
             AND identity_key IS NULL
             AND source_media_id IS NULL
+        )
+        OR (
+            item_kind = 'collage'
+            AND media_path IS NULL
+            AND identity_key IS NULL
+            AND source_media_id IS NULL
+            AND collage_spec IS NOT NULL
         )
     ),
     CHECK (background IS NULL OR background IN ('dark', 'light', 'accent'))
@@ -216,6 +226,9 @@ CREATE TABLE IF NOT EXISTS studio_audio_clips (
     loop INTEGER NOT NULL DEFAULT 0
         CHECK (loop IN (0, 1)),
     duration_s REAL,
+    start_s REAL NOT NULL DEFAULT 0.0,
+    source_in_s REAL,
+    source_out_s REAL,
     added_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_studio_audio_clips_project
@@ -390,11 +403,13 @@ STUDIO_LAST_OPENED_KEY = "studio_last_opened_project_id"
 STUDIO_MUSIC_MAX_TRACKS = 8
 STUDIO_MUSIC_LANE = "music"
 STUDIO_MUSIC_START_MAX_S = 86400.0
+STUDIO_SFX_LANE = "sfx"
+STUDIO_SFX_MAX_CLIPS = 16
 
 
 @dataclass
 class StudioAudioClip:
-    """One soundtrack reference in a Studio project playlist (never copies the file)."""
+    """One soundtrack or SFX reference in a Studio project (never copies the file)."""
 
     id: int
     project_id: int
@@ -408,6 +423,10 @@ class StudioAudioClip:
     loop: bool
     added_at: str
     duration_s: float | None = None
+    # SFX-only Story placement / source trim (music ignores defaults).
+    start_s: float = 0.0
+    source_in_s: float | None = None
+    source_out_s: float | None = None
 
 
 @dataclass
@@ -422,9 +441,24 @@ class StudioProject:
     clip_count: int = 0
 
 
+@dataclass(frozen=True)
+class StudioProjectUsage:
+    """One saved Studio project that references a library media row.
+
+    ``clip_count`` is Story-clip occurrences only. ``has_original`` is true when
+    a ``studio_originals`` row still references the media (including after all
+    Story clips for that file were removed).
+    """
+
+    id: int
+    title: str
+    clip_count: int
+    has_original: bool = False
+
+
 @dataclass
 class StudioClip:
-    """One Story clip: media reference or generated Title Card (never copies files)."""
+    """One Story clip: media reference or generated Title Card/Collage."""
 
     id: int
     project_id: int
@@ -454,6 +488,8 @@ class StudioClip:
     subtitle_text: str | None = None
     card_duration_s: float | None = None
     background: str | None = None
+    collage_spec: str | None = None
+    collage_duration_s: float | None = None
 
     @property
     def media_id(self) -> int | None:
@@ -709,6 +745,7 @@ class Database:
         Database._migrate_studio_projects_and_clips(conn)
         Database._migrate_studio_clips_title_cards(conn)
         Database._migrate_studio_clips_transition_duration(conn)
+        Database._migrate_studio_clips_collage(conn)
         Database._migrate_studio_audio_clips(conn)
         Database._migrate_albums(conn)
         Database._migrate_studio_originals(conn)
@@ -1020,6 +1057,149 @@ class Database:
             )
 
     @staticmethod
+    def _migrate_studio_clips_collage(conn: sqlite3.Connection) -> None:
+        """Allow generated Collages (ADR 0038): collage_spec + widened item_kind CHECK."""
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='studio_clips'"
+        ).fetchone()
+        if not exists:
+            return
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='studio_clips'"
+        ).fetchone()
+        sql = str(row[0] or "") if row is not None else ""
+        cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(studio_clips)").fetchall()
+        }
+        if (
+            "collage_spec" in cols
+            and "collage_duration_s" in cols
+            and "'collage'" in sql
+        ):
+            return
+        # Restartable rebuild: drop leftover staging from an interrupted attempt.
+        conn.execute("DROP TABLE IF EXISTS studio_clips__collage_mig")
+        try:
+            conn.execute(
+                """
+                CREATE TABLE studio_clips__collage_mig (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL REFERENCES studio_projects(id) ON DELETE CASCADE,
+                    item_kind TEXT NOT NULL DEFAULT 'media',
+                    media_path TEXT,
+                    identity_key TEXT,
+                    source_media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
+                    position INTEGER NOT NULL,
+                    filename_snapshot TEXT NOT NULL,
+                    recorded_at_snapshot TEXT,
+                    kind_snapshot TEXT NOT NULL,
+                    photo_duration_s REAL,
+                    source_start REAL,
+                    source_end REAL,
+                    playback_speed REAL NOT NULL DEFAULT 1.0,
+                    volume REAL NOT NULL DEFAULT 1.0,
+                    transition TEXT,
+                    transition_duration_s REAL,
+                    effect_settings TEXT NOT NULL DEFAULT '{}',
+                    title_text TEXT,
+                    subtitle_text TEXT,
+                    card_duration_s REAL,
+                    background TEXT,
+                    collage_spec TEXT,
+                    collage_duration_s REAL,
+                    added_at TEXT NOT NULL,
+                    CHECK (item_kind IN ('media', 'title_card', 'collage')),
+                    CHECK (
+                        (item_kind = 'media' AND media_path IS NOT NULL AND identity_key IS NOT NULL)
+                        OR (
+                            item_kind = 'title_card'
+                            AND media_path IS NULL
+                            AND identity_key IS NULL
+                            AND source_media_id IS NULL
+                        )
+                        OR (
+                            item_kind = 'collage'
+                            AND media_path IS NULL
+                            AND identity_key IS NULL
+                            AND source_media_id IS NULL
+                            AND collage_spec IS NOT NULL
+                        )
+                    ),
+                    CHECK (background IS NULL OR background IN ('dark', 'light', 'accent'))
+                )
+                """
+            )
+            src_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(studio_clips)").fetchall()
+            }
+            copy_cols = [
+                "id",
+                "project_id",
+                "item_kind",
+                "media_path",
+                "identity_key",
+                "source_media_id",
+                "position",
+                "filename_snapshot",
+                "recorded_at_snapshot",
+                "kind_snapshot",
+                "photo_duration_s",
+                "source_start",
+                "source_end",
+                "playback_speed",
+                "volume",
+                "transition",
+                "transition_duration_s",
+                "effect_settings",
+                "title_text",
+                "subtitle_text",
+                "card_duration_s",
+                "background",
+                "added_at",
+            ]
+            select_parts: list[str] = []
+            insert_parts: list[str] = []
+            for name in copy_cols:
+                if name not in src_cols:
+                    continue
+                insert_parts.append(name)
+                select_parts.append(name)
+            insert_parts.extend(["collage_spec", "collage_duration_s"])
+            select_parts.extend(
+                [
+                    "collage_spec" if "collage_spec" in src_cols else "NULL",
+                    (
+                        "collage_duration_s"
+                        if "collage_duration_s" in src_cols
+                        else "NULL"
+                    ),
+                ]
+            )
+            conn.execute(
+                f"""INSERT INTO studio_clips__collage_mig(
+                        {", ".join(insert_parts)}
+                    )
+                    SELECT {", ".join(select_parts)} FROM studio_clips"""
+            )
+            conn.execute("DROP TABLE studio_clips")
+            conn.execute(
+                "ALTER TABLE studio_clips__collage_mig RENAME TO studio_clips"
+            )
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_studio_clips_project ON studio_clips(project_id);
+                CREATE INDEX IF NOT EXISTS idx_studio_clips_identity ON studio_clips(identity_key);
+                CREATE INDEX IF NOT EXISTS idx_studio_clips_position ON studio_clips(project_id, position);
+                CREATE INDEX IF NOT EXISTS idx_studio_clips_path ON studio_clips(media_path);
+                CREATE INDEX IF NOT EXISTS idx_studio_clips_source_media ON studio_clips(source_media_id);
+                CREATE INDEX IF NOT EXISTS idx_studio_clips_item_kind ON studio_clips(project_id, item_kind);
+                """
+            )
+        except Exception:
+            conn.execute("DROP TABLE IF EXISTS studio_clips__collage_mig")
+            raise
+
+    @staticmethod
     def _migrate_studio_audio_clips(conn: sqlite3.Connection) -> None:
         """Optional per-project music playlist (Issue #25 / #38)."""
         conn.execute(
@@ -1039,6 +1219,9 @@ class Database:
                 loop INTEGER NOT NULL DEFAULT 0
                     CHECK (loop IN (0, 1)),
                 duration_s REAL,
+                start_s REAL NOT NULL DEFAULT 0.0,
+                source_in_s REAL,
+                source_out_s REAL,
                 added_at TEXT NOT NULL
             )"""
         )
@@ -1052,6 +1235,14 @@ class Database:
         }
         if "duration_s" not in cols:
             conn.execute("ALTER TABLE studio_audio_clips ADD COLUMN duration_s REAL")
+        if "start_s" not in cols:
+            conn.execute(
+                "ALTER TABLE studio_audio_clips ADD COLUMN start_s REAL NOT NULL DEFAULT 0.0"
+            )
+        if "source_in_s" not in cols:
+            conn.execute("ALTER TABLE studio_audio_clips ADD COLUMN source_in_s REAL")
+        if "source_out_s" not in cols:
+            conn.execute("ALTER TABLE studio_audio_clips ADD COLUMN source_out_s REAL")
 
     @staticmethod
     def _migrate_albums(conn: sqlite3.Connection) -> None:
@@ -2051,10 +2242,8 @@ class Database:
                     (media_path, now, orphan["id"]),
                 )
 
-    def get_image_adjust(self, media_path: str | Path):
-        """Saved photo grade. Missing or corrupt JSON is neutral."""
-        from orga_drone.studio_image import image_adjust_from_stored
-
+    def get_image_adjust_json(self, media_path: str | Path) -> str | None:
+        """Raw photo color JSON from media_meta, or None when missing."""
         media_path = str(media_path)
         with self.connect() as conn:
             row = conn.execute(
@@ -2062,36 +2251,38 @@ class Database:
                 (media_path,),
             ).fetchone()
         if row is None:
-            return image_adjust_from_stored(None)
-        return image_adjust_from_stored(row["image_adjust_json"])
+            return None
+        value = row["image_adjust_json"]
+        return None if value is None else str(value)
+
+    def get_image_adjust(self, media_path: str | Path):
+        """Saved photo grade. Missing or corrupt JSON is neutral."""
+        from orga_drone.studio_image import image_adjust_from_stored
+
+        return image_adjust_from_stored(self.get_image_adjust_json(media_path))
 
     def get_photo_look_id(self, media_path: str | Path) -> str:
         """Quick Look id for a photo. Missing → empty (Custom)."""
         from orga_drone.studio_looks import look_id_from_stored
 
-        media_path = str(media_path)
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT image_adjust_json FROM media_meta WHERE media_path = ?",
-                (media_path,),
-            ).fetchone()
-        if row is None:
-            return ""
-        return look_id_from_stored(row["image_adjust_json"])
+        return look_id_from_stored(self.get_image_adjust_json(media_path))
 
-    def set_image_adjust(
+    def set_image_adjust_json(
         self,
         media_path: str | Path,
-        image,
+        raw: str | None,
         *,
         identity_key: str | None = None,
-        look_id: str = "",
+        record_undo: bool = True,
     ) -> None:
-        """Store a photo grade on the user-meta row. Does not change other fields or the file."""
-        from orga_drone.studio_looks import dump_photo_adjust
+        """Replace the photo color JSON blob. Does not modify the source file."""
+        from orga_drone.photo_color import push_photo_color_undo
 
         media_path = str(media_path)
-        raw = dump_photo_adjust(image, look_id)
+        previous = self.get_image_adjust_json(media_path)
+        payload = "" if raw is None else str(raw)
+        if record_undo and previous != payload:
+            push_photo_color_undo(media_path, previous)
         now = datetime.now().isoformat(timespec="seconds")
         with self.connect() as conn:
             existing = conn.execute(
@@ -2105,7 +2296,7 @@ class Database:
                            identity_key = COALESCE(?, identity_key),
                            updated_at = ?
                        WHERE media_path = ?""",
-                    (raw, identity_key, now, media_path),
+                    (payload or None, identity_key, now, media_path),
                 )
                 return
             conn.execute(
@@ -2113,8 +2304,30 @@ class Database:
                      media_path, identity_key, stars, favorite, tags_json, notes,
                      updated_at, image_adjust_json
                    ) VALUES (?, ?, 0, 0, '[]', '', ?, ?)""",
-                (media_path, identity_key, now, raw),
+                (media_path, identity_key, now, payload or None),
             )
+
+    def set_image_adjust(
+        self,
+        media_path: str | Path,
+        image,
+        *,
+        identity_key: str | None = None,
+        look_id: str = "",
+        record_undo: bool = True,
+    ) -> None:
+        """Store a photo grade on the user-meta row. Does not change other fields or the file."""
+        from orga_drone.studio_looks import dump_photo_adjust
+
+        media_path = str(media_path)
+        existing = self.get_image_adjust_json(media_path)
+        raw = dump_photo_adjust(image, look_id, existing=existing)
+        self.set_image_adjust_json(
+            media_path,
+            raw,
+            identity_key=identity_key,
+            record_undo=record_undo,
+        )
 
     def ensure_default_studio_project(self, *, title: str = "Your story") -> StudioProject:
         """Return the first Studio project, creating one if the table is empty."""
@@ -2143,13 +2356,13 @@ class Database:
                 id=int(pid), title=title, created_at=now, updated_at=now
             )
 
-    def create_studio_project(self, title: str = "Your story") -> StudioProject:
+    def create_studio_project(self, title: str = "Your story", *, connection: sqlite3.Connection | None = None) -> StudioProject:
         """Create a new Studio project (does not touch media)."""
         clean = (title or "").strip() or "Your story"
         if len(clean) > 120:
             clean = clean[:120]
         now = datetime.now().isoformat(timespec="seconds")
-        with self.connect() as conn:
+        with nullcontext(connection) if connection is not None else self.connect() as conn:
             cur = conn.execute(
                 """INSERT INTO studio_projects(title, created_at, updated_at)
                    VALUES (?, ?, ?)""",
@@ -2161,8 +2374,8 @@ class Database:
                 id=int(pid), title=clean, created_at=now, updated_at=now
             )
 
-    def get_studio_project(self, project_id: int) -> StudioProject | None:
-        with self.connect() as conn:
+    def get_studio_project(self, project_id: int, *, connection: sqlite3.Connection | None = None) -> StudioProject | None:
+        with nullcontext(connection) if connection is not None else self.connect() as conn:
             row = conn.execute(
                 """SELECT id, title, music_start_s, created_at, updated_at
                    FROM studio_projects WHERE id = ?""",
@@ -2188,8 +2401,8 @@ class Database:
             return None
         return str(row["value"])
 
-    def set_app_state(self, key: str, value: str) -> None:
-        with self.connect() as conn:
+    def set_app_state(self, key: str, value: str, *, connection: sqlite3.Connection | None = None) -> None:
+        with nullcontext(connection) if connection is not None else self.connect() as conn:
             conn.execute(
                 """INSERT INTO app_state(key, value) VALUES (?, ?)
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
@@ -2207,11 +2420,12 @@ class Database:
             return None
         return self.get_studio_project(project_id)
 
-    def set_open_studio_project_id(self, project_id: int | None) -> None:
+    def set_open_studio_project_id(self, project_id: int | None, *, connection: sqlite3.Connection | None = None) -> None:
         """Remember the open Studio project. ``None`` means browser mode."""
         self.set_app_state(
             STUDIO_LAST_OPENED_KEY,
             "" if project_id is None else str(int(project_id)),
+            connection=connection,
         )
 
     def resolve_studio_page_project(self) -> StudioProject | None:
@@ -2252,7 +2466,7 @@ class Database:
             for r in rows
         ]
 
-    def set_studio_project_title(self, project_id: int, title: str) -> StudioProject:
+    def set_studio_project_title(self, project_id: int, title: str, *, connection: sqlite3.Connection | None = None) -> StudioProject:
         """Persist an editable project title. Never renames source media."""
         clean = (title or "").strip()
         if not clean:
@@ -2260,7 +2474,7 @@ class Database:
         if len(clean) > 120:
             clean = clean[:120]
         now = datetime.now().isoformat(timespec="seconds")
-        with self.connect() as conn:
+        with nullcontext(connection) if connection is not None else self.connect() as conn:
             cur = conn.execute(
                 """UPDATE studio_projects
                    SET title = ?, updated_at = ?
@@ -2269,7 +2483,7 @@ class Database:
             )
             if cur.rowcount == 0:
                 raise ValueError("studio project not found")
-        project = self.get_studio_project(project_id)
+        project = self.get_studio_project(project_id, connection=connection)
         assert project is not None
         return project
 
@@ -2295,9 +2509,9 @@ class Database:
         assert project is not None
         return project
 
-    def delete_studio_project(self, project_id: int) -> bool:
+    def delete_studio_project(self, project_id: int, *, connection: sqlite3.Connection | None = None) -> bool:
         """Delete a project and its clips. Never deletes media assets or files."""
-        with self.connect() as conn:
+        with nullcontext(connection) if connection is not None else self.connect() as conn:
             cur = conn.execute(
                 "DELETE FROM studio_projects WHERE id = ?",
                 (project_id,),
@@ -2317,8 +2531,12 @@ class Database:
             return True
 
     def _audio_clip_from_row(self, row: sqlite3.Row) -> StudioAudioClip:
-        raw_duration = row["duration_s"] if "duration_s" in row.keys() else None
+        keys = row.keys()
+        raw_duration = row["duration_s"] if "duration_s" in keys else None
         duration_s = float(raw_duration) if raw_duration is not None else None
+        raw_start = row["start_s"] if "start_s" in keys else 0.0
+        raw_in = row["source_in_s"] if "source_in_s" in keys else None
+        raw_out = row["source_out_s"] if "source_out_s" in keys else None
         return StudioAudioClip(
             id=int(row["id"]),
             project_id=int(row["project_id"]),
@@ -2332,6 +2550,9 @@ class Database:
             loop=bool(int(row["loop"])),
             added_at=str(row["added_at"]),
             duration_s=duration_s,
+            start_s=float(raw_start or 0.0),
+            source_in_s=float(raw_in) if raw_in is not None else None,
+            source_out_s=float(raw_out) if raw_out is not None else None,
         )
 
     def _probe_music_duration_s(self, file_path: str) -> float | None:
@@ -2361,8 +2582,8 @@ class Database:
                 (position, int(row["id"]), project_id),
             )
 
-    def list_studio_music(self, project_id: int) -> list[StudioAudioClip]:
-        with self.connect() as conn:
+    def list_studio_music(self, project_id: int, *, connection: sqlite3.Connection | None = None) -> list[StudioAudioClip]:
+        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
             rows = conn.execute(
                 """SELECT id, project_id, lane, position, file_path, display_name,
                           volume, fade_in_s, fade_out_s, loop, duration_s, added_at
@@ -2585,7 +2806,223 @@ class Database:
                 "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
                 (now, project_id),
             )
-        return [clip.id for clip in self.list_studio_music(project_id)]
+            return [clip.id for clip in self.list_studio_music(project_id)]
+
+    def list_studio_sfx(
+        self, project_id: int, *, connection: sqlite3.Connection | None = None
+    ) -> list[StudioAudioClip]:
+        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
+            rows = conn.execute(
+                """SELECT id, project_id, lane, position, file_path, display_name,
+                          volume, fade_in_s, fade_out_s, loop, duration_s,
+                          start_s, source_in_s, source_out_s, added_at
+                   FROM studio_audio_clips
+                   WHERE project_id = ? AND lane = ?
+                   ORDER BY start_s ASC, position ASC, id ASC""",
+                (project_id, STUDIO_SFX_LANE),
+            ).fetchall()
+        return [self._audio_clip_from_row(row) for row in rows]
+
+    def get_studio_sfx_clip(
+        self, project_id: int, clip_id: int
+    ) -> StudioAudioClip | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """SELECT id, project_id, lane, position, file_path, display_name,
+                          volume, fade_in_s, fade_out_s, loop, duration_s,
+                          start_s, source_in_s, source_out_s, added_at
+                   FROM studio_audio_clips
+                   WHERE project_id = ? AND id = ? AND lane = ?""",
+                (project_id, clip_id, STUDIO_SFX_LANE),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._audio_clip_from_row(row)
+
+    def append_studio_sfx(
+        self,
+        project_id: int,
+        file_path: str,
+        *,
+        start_s: float = 0.0,
+        source_in_s: float | None = None,
+        source_out_s: float | None = None,
+        volume: float = 0.8,
+        fade_in_s: float = 0.0,
+        fade_out_s: float = 0.0,
+    ) -> StudioAudioClip:
+        """Insert a freely placed SFX clip. Never copies the file."""
+        from orga_drone.studio_sfx import (
+            clamp_sfx_fade_s,
+            clamp_sfx_start_s,
+            clamp_sfx_volume,
+            resolve_sfx_trim,
+        )
+
+        dest = Path(file_path)
+        display = dest.name
+        now = datetime.now().isoformat(timespec="seconds")
+        duration_s = self._probe_music_duration_s(str(dest))
+        start = clamp_sfx_start_s(start_s)
+        trim_in, trim_out = resolve_sfx_trim(
+            duration_s=duration_s,
+            source_in_s=source_in_s,
+            source_out_s=source_out_s,
+        )
+        vol = clamp_sfx_volume(volume)
+        fade_in = clamp_sfx_fade_s(fade_in_s)
+        fade_out = clamp_sfx_fade_s(fade_out_s)
+        with self.connect() as conn:
+            project = conn.execute(
+                "SELECT id FROM studio_projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if project is None:
+                raise ValueError("studio project not found")
+            count_row = conn.execute(
+                """SELECT COUNT(*) AS n FROM studio_audio_clips
+                   WHERE project_id = ? AND lane = ?""",
+                (project_id, STUDIO_SFX_LANE),
+            ).fetchone()
+            count = int(count_row["n"]) if count_row is not None else 0
+            if count >= STUDIO_SFX_MAX_CLIPS:
+                raise ValueError("sfx_limit")
+            cur = conn.execute(
+                """INSERT INTO studio_audio_clips(
+                       project_id, lane, position, file_path, display_name,
+                       volume, fade_in_s, fade_out_s, loop, duration_s,
+                       start_s, source_in_s, source_out_s, added_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)""",
+                (
+                    project_id,
+                    STUDIO_SFX_LANE,
+                    count,
+                    str(dest),
+                    display,
+                    vol,
+                    fade_in,
+                    fade_out,
+                    duration_s,
+                    start,
+                    trim_in,
+                    trim_out,
+                    now,
+                ),
+            )
+            clip_id = int(cur.lastrowid or 0)
+            conn.execute(
+                "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+        clip = self.get_studio_sfx_clip(project_id, clip_id)
+        assert clip is not None
+        return clip
+
+    def patch_studio_sfx_clip(
+        self,
+        project_id: int,
+        clip_id: int,
+        *,
+        volume: float | None = None,
+        fade_in_s: float | None = None,
+        fade_out_s: float | None = None,
+        start_s: float | None = None,
+        source_in_s: float | None = None,
+        source_out_s: float | None = None,
+        file_path: str | None = None,
+    ) -> StudioAudioClip:
+        from orga_drone.studio_sfx import (
+            clamp_sfx_fade_s,
+            clamp_sfx_start_s,
+            clamp_sfx_volume,
+            resolve_sfx_trim,
+        )
+
+        current = self.get_studio_sfx_clip(project_id, clip_id)
+        if current is None:
+            raise ValueError("studio sfx not found")
+        next_path = current.file_path
+        next_name = current.display_name
+        next_duration = current.duration_s
+        if file_path is not None:
+            dest = Path(file_path)
+            next_path = str(dest)
+            next_name = dest.name
+            next_duration = self._probe_music_duration_s(next_path)
+        next_volume = current.volume if volume is None else clamp_sfx_volume(volume)
+        next_fade_in = (
+            current.fade_in_s if fade_in_s is None else clamp_sfx_fade_s(fade_in_s)
+        )
+        next_fade_out = (
+            current.fade_out_s if fade_out_s is None else clamp_sfx_fade_s(fade_out_s)
+        )
+        next_start = current.start_s if start_s is None else clamp_sfx_start_s(start_s)
+        want_in = current.source_in_s if source_in_s is None else source_in_s
+        want_out = current.source_out_s if source_out_s is None else source_out_s
+        trim_in, trim_out = resolve_sfx_trim(
+            duration_s=next_duration,
+            source_in_s=want_in,
+            source_out_s=want_out,
+        )
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            conn.execute(
+                """UPDATE studio_audio_clips
+                   SET volume = ?, fade_in_s = ?, fade_out_s = ?,
+                       file_path = ?, display_name = ?, duration_s = ?,
+                       start_s = ?, source_in_s = ?, source_out_s = ?
+                   WHERE id = ? AND project_id = ? AND lane = ?""",
+                (
+                    next_volume,
+                    next_fade_in,
+                    next_fade_out,
+                    next_path,
+                    next_name,
+                    next_duration,
+                    next_start,
+                    trim_in,
+                    trim_out,
+                    clip_id,
+                    project_id,
+                    STUDIO_SFX_LANE,
+                ),
+            )
+            conn.execute(
+                "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+        clip = self.get_studio_sfx_clip(project_id, clip_id)
+        assert clip is not None
+        return clip
+
+    def delete_studio_sfx_clip(self, project_id: int, clip_id: int) -> bool:
+        """Drop one SFX reference. Never deletes the audio file on disk."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            cur = conn.execute(
+                """DELETE FROM studio_audio_clips
+                   WHERE project_id = ? AND id = ? AND lane = ?""",
+                (project_id, clip_id, STUDIO_SFX_LANE),
+            )
+            if cur.rowcount == 0:
+                return False
+            rows = conn.execute(
+                """SELECT id FROM studio_audio_clips
+                   WHERE project_id = ? AND lane = ?
+                   ORDER BY start_s ASC, position ASC, id ASC""",
+                (project_id, STUDIO_SFX_LANE),
+            ).fetchall()
+            for position, row in enumerate(rows):
+                conn.execute(
+                    """UPDATE studio_audio_clips SET position = ?
+                       WHERE id = ? AND project_id = ?""",
+                    (position, int(row["id"]), project_id),
+                )
+            conn.execute(
+                "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+            return True
 
     def add_studio_item(
         self,
@@ -2597,6 +3034,7 @@ class Database:
         kind: str,
         project_id: int | None = None,
         source_media_id: int | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> tuple[int, bool]:
         """Add a clip to a Studio project. Returns ``(clip_id, created)``.
 
@@ -2607,14 +3045,14 @@ class Database:
         kind_snapshot = kind if kind in {"photo", "video"} else "photo"
         now = datetime.now().isoformat(timespec="seconds")
         project = (
-            self.get_studio_project(project_id)
+            self.get_studio_project(project_id, connection=connection)
             if project_id is not None
             else self.ensure_default_studio_project()
         )
         if project is None:
             raise ValueError("studio project not found")
         pid = project.id
-        with self.connect() as conn:
+        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
             if source_media_id is None:
                 media_row = conn.execute(
                     "SELECT id FROM media WHERE path = ?",
@@ -2854,10 +3292,207 @@ class Database:
             raise ValueError("studio item not found")
         return clip
 
-    def remove_studio_item(self, studio_item_id: int) -> bool:
-        """Remove one Studio clip. Never deletes media assets."""
+    def add_studio_collage(
+        self,
+        project_id: int,
+        *,
+        collage_spec: dict | str | None = None,
+        collage_duration_s: float | None = None,
+        preset: str | None = None,
+    ) -> StudioClip:
+        """Append a generated Collage Story item (ADR 0038). Never copies media."""
+        from orga_drone.studio_collage import (
+            COLLAGE_KIND,
+            DEFAULT_DURATION_S,
+            ITEM_KIND_COLLAGE,
+            clamp_collage_duration,
+            dump_collage_spec,
+            normalize_spec,
+            preset_spec,
+        )
+
+        project = self.get_studio_project(project_id)
+        if project is None:
+            raise ValueError("studio project not found")
+        if preset is not None:
+            spec = preset_spec(preset)
+        elif collage_spec is None:
+            spec = preset_spec("1+1")
+        elif isinstance(collage_spec, str):
+            from orga_drone.studio_collage import collage_spec_from_raw
+
+            spec = collage_spec_from_raw(collage_spec)
+        else:
+            spec = normalize_spec(collage_spec)
+        if collage_duration_s is not None:
+            spec["duration_s"] = clamp_collage_duration(float(collage_duration_s))
+        else:
+            spec["duration_s"] = clamp_collage_duration(
+                float(spec.get("duration_s") or DEFAULT_DURATION_S)
+            )
+        payload = dump_collage_spec(spec)
+        duration = float(spec["duration_s"])
         now = datetime.now().isoformat(timespec="seconds")
         with self.connect() as conn:
+            pos_row = conn.execute(
+                """SELECT COALESCE(MAX(position), 0) + 1 AS next_pos
+                   FROM studio_clips WHERE project_id = ?""",
+                (project.id,),
+            ).fetchone()
+            position = int(pos_row["next_pos"])
+            cur = conn.execute(
+                """INSERT INTO studio_clips(
+                     project_id, item_kind, media_path, identity_key, source_media_id,
+                     position, filename_snapshot, recorded_at_snapshot, kind_snapshot,
+                     photo_duration_s, source_start, source_end,
+                     playback_speed, volume, transition, effect_settings,
+                     title_text, subtitle_text, card_duration_s, background,
+                     collage_spec, collage_duration_s, added_at
+                   ) VALUES (?, ?, NULL, NULL, NULL, ?, '', NULL, ?, NULL, NULL, NULL,
+                             1.0, 1.0, NULL, '{}', NULL, NULL, NULL, NULL, ?, ?, ?)""",
+                (
+                    project.id,
+                    ITEM_KIND_COLLAGE,
+                    position,
+                    COLLAGE_KIND,
+                    payload,
+                    duration,
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                (now, project.id),
+            )
+            item_id = cur.lastrowid
+            assert item_id is not None
+        items = {i.id: i for i in self.list_studio_items(project.id)}
+        clip = items.get(int(item_id))
+        assert clip is not None
+        return clip
+
+    def set_studio_collage_leaf_grade(
+        self,
+        studio_item_id: int,
+        leaf_id: str,
+        *,
+        section: str,
+        payload: dict[str, object],
+    ) -> StudioClip:
+        """Patch one collage leaf grade using shared Color Workspace helpers (#469)."""
+        from orga_drone.studio_collage import ITEM_KIND_COLLAGE, collage_spec_from_raw
+        from orga_drone.studio_collage_grade import (
+            apply_color_look,
+            apply_color_wheels,
+            apply_hsl,
+            apply_image_adjust,
+            apply_quick_look,
+            clear_leaf_grade,
+        )
+
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT project_id, item_kind, collage_spec FROM studio_clips WHERE id = ?",
+                (studio_item_id,),
+            ).fetchone()
+        if row is None:
+            raise ValueError("studio item not found")
+        if str(row["item_kind"] or "") != ITEM_KIND_COLLAGE:
+            raise ValueError("not a collage")
+        spec = collage_spec_from_raw(
+            str(row["collage_spec"]) if row["collage_spec"] is not None else None
+        )
+        key = str(section or "").strip().lower()
+        if key == "image":
+            next_spec = apply_image_adjust(spec, leaf_id, payload)
+        elif key == "hsl":
+            next_spec = apply_hsl(spec, leaf_id, payload)
+        elif key in {"color-wheels", "color_wheels", "wheels"}:
+            next_spec = apply_color_wheels(spec, leaf_id, payload)
+        elif key in {"color", "color_look", "lut"}:
+            next_spec = apply_color_look(spec, leaf_id, payload)
+        elif key in {"look", "quick_look", "quick-look"}:
+            next_spec = apply_quick_look(spec, leaf_id, payload)
+        elif key in {"clear", "reset"}:
+            next_spec = clear_leaf_grade(spec, leaf_id)
+        else:
+            raise ValueError(f"unknown collage leaf grade section: {section}")
+        return self.update_studio_collage(studio_item_id, collage_spec=next_spec)
+
+    def update_studio_collage(
+        self,
+        studio_item_id: int,
+        *,
+        collage_spec: dict | str | None = None,
+        collage_duration_s: float | None = None,
+    ) -> StudioClip:
+        """Patch Collage fields. Raises ValueError if the row is not a collage."""
+        from orga_drone.studio_collage import (
+            ITEM_KIND_COLLAGE,
+            clamp_collage_duration,
+            collage_spec_from_raw,
+            dump_collage_spec,
+        )
+
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT project_id, item_kind, collage_spec, collage_duration_s "
+                "FROM studio_clips WHERE id = ?",
+                (studio_item_id,),
+            ).fetchone()
+        if row is None:
+            raise ValueError("studio item not found")
+        if str(row["item_kind"] or "") != ITEM_KIND_COLLAGE:
+            raise ValueError("not a collage")
+        from orga_drone.studio_collage import merge_public_media_paths
+
+        persisted_raw = (
+            str(row["collage_spec"]) if row["collage_spec"] is not None else None
+        )
+        persisted_spec = collage_spec_from_raw(persisted_raw)
+        if collage_spec is None:
+            next_spec = persisted_spec
+        elif isinstance(collage_spec, str):
+            try:
+                incoming = json.loads(collage_spec)
+            except json.JSONDecodeError as exc:
+                raise ValueError("collage_spec must be JSON") from exc
+            if not isinstance(incoming, dict):
+                raise ValueError("collage_spec must be an object")
+            next_spec = merge_public_media_paths(incoming, persisted_spec)
+        else:
+            next_spec = merge_public_media_paths(collage_spec, persisted_spec)
+        if collage_duration_s is not None:
+            next_spec["duration_s"] = clamp_collage_duration(float(collage_duration_s))
+        elif row["collage_duration_s"] is not None:
+            next_spec["duration_s"] = clamp_collage_duration(
+                float(row["collage_duration_s"])
+            )
+        payload = dump_collage_spec(next_spec)
+        duration = float(next_spec["duration_s"])
+        now = datetime.now().isoformat(timespec="seconds")
+        project_id = int(row["project_id"])
+        with self.connect() as conn:
+            conn.execute(
+                """UPDATE studio_clips
+                   SET collage_spec = ?, collage_duration_s = ?
+                   WHERE id = ? AND item_kind = ?""",
+                (payload, duration, studio_item_id, ITEM_KIND_COLLAGE),
+            )
+            conn.execute(
+                "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+        items = {i.id: i for i in self.list_studio_items(project_id)}
+        clip = items.get(studio_item_id)
+        if clip is None:
+            raise ValueError("studio item not found")
+        return clip
+
+    def remove_studio_item(self, studio_item_id: int, *, connection: sqlite3.Connection | None = None) -> bool:
+        """Remove one Studio clip. Never deletes media assets."""
+        now = datetime.now().isoformat(timespec="seconds")
+        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
             row = conn.execute(
                 "SELECT project_id FROM studio_clips WHERE id = ?",
                 (studio_item_id,),
@@ -2913,6 +3548,63 @@ class Database:
                 ).fetchone()
         return row is not None
 
+    def studio_projects_for_media(self, media_id: int) -> list[StudioProjectUsage]:
+        """List saved Studio projects that reference this library media row.
+
+        Membership comes from Story clips and/or kept ``studio_originals`` rows
+        (Originals can outlive every Story clip of that file). Matching prefers
+        an explicit ``source_media_id``; path is only a legacy fallback when the
+        stored id is NULL. Filename alone never counts. ``clip_count`` is Story
+        occurrences only; ``has_original`` is separate. Deleted projects are
+        omitted via the project join.
+        """
+        media = self.get_media(media_id)
+        if media is None:
+            return []
+        # Explicit id wins. Path matches only orphan/legacy rows without an id,
+        # so a stale path for another file cannot claim this media (or vice versa).
+        clip_match = (
+            "(c.source_media_id = ? OR "
+            "(c.source_media_id IS NULL AND c.media_path = ?))"
+        )
+        original_match = (
+            "(o.source_media_id = ? OR "
+            "(o.source_media_id IS NULL AND o.media_path = ?))"
+        )
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""SELECT p.id, p.title,
+                          COALESCE(clips.clip_count, 0) AS clip_count,
+                          CASE WHEN originals.project_id IS NULL THEN 0 ELSE 1 END
+                            AS has_original
+                   FROM studio_projects p
+                   LEFT JOIN (
+                     SELECT c.project_id, COUNT(c.id) AS clip_count
+                     FROM studio_clips c
+                     WHERE c.item_kind = 'media'
+                       AND {clip_match}
+                     GROUP BY c.project_id
+                   ) clips ON clips.project_id = p.id
+                   LEFT JOIN (
+                     SELECT DISTINCT o.project_id
+                     FROM studio_originals o
+                     WHERE {original_match}
+                   ) originals ON originals.project_id = p.id
+                   WHERE clips.clip_count IS NOT NULL
+                      OR originals.project_id IS NOT NULL
+                   ORDER BY p.title COLLATE NOCASE, p.id""",
+                (media.id, media.path, media.id, media.path),
+            ).fetchall()
+        return [
+            StudioProjectUsage(
+                id=int(r["id"]),
+                title=str(r["title"]),
+                clip_count=int(r["clip_count"]),
+                has_original=bool(r["has_original"]),
+            )
+            for r in rows
+        ]
+
     def studio_paths_among(
         self, paths: list[str], project_id: int | None = None
     ) -> set[str]:
@@ -2931,18 +3623,18 @@ class Database:
         return {str(r["media_path"]) for r in rows}
 
     def list_studio_items(
-        self, project_id: int | None = None
+        self, project_id: int | None = None, *, connection: sqlite3.Connection | None = None
     ) -> list[StudioClip]:
         from orga_drone.studio_estimate import effective_kind
 
         project = (
-            self.get_studio_project(project_id)
+            self.get_studio_project(project_id, connection=connection)
             if project_id is not None
             else self.ensure_default_studio_project()
         )
         if project is None:
             return []
-        with self.connect() as conn:
+        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
             rows = conn.execute(
                 """SELECT s.id, s.project_id, s.item_kind, s.media_path, s.identity_key,
                           s.position, s.filename_snapshot, s.recorded_at_snapshot, s.added_at,
@@ -2951,6 +3643,7 @@ class Database:
                           s.playback_speed, s.volume, s.transition, s.transition_duration_s,
                           s.effect_settings,
                           s.title_text, s.subtitle_text, s.card_duration_s, s.background,
+                          s.collage_spec, s.collage_duration_s,
                           s.source_media_id AS stored_media_id,
                           m.id AS media_id, m.filename AS live_filename,
                           m.recorded_at AS live_recorded_at, m.kind AS live_kind,
@@ -2965,7 +3658,9 @@ class Database:
         for r in rows:
             item_kind = str(r["item_kind"] or "media")
             is_title = item_kind == "title_card"
-            available = True if is_title else r["media_id"] is not None
+            is_collage = item_kind == "collage"
+            is_generated = is_title or is_collage
+            available = True if is_generated else r["media_id"] is not None
             live_kind = (
                 str(r["live_kind"]) if available and r["live_kind"] else None
             )
@@ -2973,10 +3668,14 @@ class Database:
             kind = (
                 "title_card"
                 if is_title
-                else effective_kind(
-                    available=available,
-                    live_kind=live_kind,
-                    kind_snapshot=kind_snapshot,
+                else (
+                    "collage"
+                    if is_collage
+                    else effective_kind(
+                        available=available,
+                        live_kind=live_kind,
+                        kind_snapshot=kind_snapshot,
+                    )
                 )
             )
             photo_raw = r["photo_duration_s"]
@@ -2995,17 +3694,39 @@ class Database:
                 str(r["subtitle_text"]) if r["subtitle_text"] is not None else None
             )
             card_raw = r["card_duration_s"]
+            collage_raw = r["collage_duration_s"]
+            collage_spec = (
+                str(r["collage_spec"]) if r["collage_spec"] is not None else None
+            )
             caption = title_text or ""
+            if is_collage:
+                display_name = "Collage"
+            elif is_title:
+                display_name = caption
+            elif available and r["live_filename"]:
+                display_name = str(r["live_filename"])
+            else:
+                display_name = str(r["filename_snapshot"])
+            if is_title and card_raw is not None:
+                duration_s = float(card_raw)
+            elif is_collage and collage_raw is not None:
+                duration_s = float(collage_raw)
+            elif available and r["live_duration_s"] is not None:
+                duration_s = float(r["live_duration_s"])
+            else:
+                duration_s = None
             out.append(
                 StudioClip(
                     id=int(r["id"]),
                     project_id=int(r["project_id"]),
                     media_path=(
-                        None if is_title or r["media_path"] is None else str(r["media_path"])
+                        None
+                        if is_generated or r["media_path"] is None
+                        else str(r["media_path"])
                     ),
                     identity_key=(
                         None
-                        if is_title or r["identity_key"] is None
+                        if is_generated or r["identity_key"] is None
                         else str(r["identity_key"])
                     ),
                     position=int(r["position"]),
@@ -3017,19 +3738,15 @@ class Database:
                     ),
                     added_at=str(r["added_at"]),
                     available=available,
-                    source_media_id=None if is_title else (live_id if live_id is not None else stored_id),
-                    filename=(
-                        caption
-                        if is_title
-                        else (
-                            str(r["live_filename"])
-                            if available and r["live_filename"]
-                            else str(r["filename_snapshot"])
-                        )
+                    source_media_id=(
+                        None
+                        if is_generated
+                        else (live_id if live_id is not None else stored_id)
                     ),
+                    filename=display_name,
                     recorded_at=(
                         None
-                        if is_title
+                        if is_generated
                         else (
                             r["live_recorded_at"]
                             if available
@@ -3037,15 +3754,7 @@ class Database:
                         )
                     ),
                     kind=kind if kind != "unknown" else None,
-                    duration_s=(
-                        float(card_raw)
-                        if is_title and card_raw is not None
-                        else (
-                            float(r["live_duration_s"])
-                            if available and r["live_duration_s"] is not None
-                            else None
-                        )
-                    ),
+                    duration_s=duration_s,
                     source_start=(
                         float(start_raw) if start_raw is not None else None
                     ),
@@ -3070,22 +3779,28 @@ class Database:
                     background=(
                         str(r["background"]) if is_title and r["background"] else None
                     ),
+                    collage_spec=collage_spec if is_collage else None,
+                    collage_duration_s=(
+                        float(collage_raw)
+                        if is_collage and collage_raw is not None
+                        else None
+                    ),
                 )
             )
         return out
 
     def reorder_studio_items(
-        self, ordered_ids: list[int], project_id: int | None = None
+        self, ordered_ids: list[int], project_id: int | None = None, *, connection: sqlite3.Connection | None = None
     ) -> list[int]:
         """Set ``position`` to 1..n for an exact permutation of project clip IDs."""
         project = (
-            self.get_studio_project(project_id)
+            self.get_studio_project(project_id, connection=connection)
             if project_id is not None
             else self.ensure_default_studio_project()
         )
         if project is None:
             raise ValueError("studio project not found")
-        with self.connect() as conn:
+        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
             existing = {
                 int(r["id"])
                 for r in conn.execute(
@@ -3203,6 +3918,8 @@ class Database:
             )
             if kind not in {"photo", "video"}:
                 raise ValueError("image adjustment only applies to photos and videos")
+            from orga_drone.studio_grade_persistence import grade_write_guard
+            grade_write_guard(str(row["effect_settings"] or ""))
             current = image_adjust_from_effect_settings(str(row["effect_settings"] or ""))
             updated = parse_image_adjust_patch(patch, current)
             blob = dump_effect_settings(str(row["effect_settings"] or ""), updated)
@@ -3258,6 +3975,8 @@ class Database:
             )
             if kind not in {"photo", "video"}:
                 raise ValueError("HSL color mixer only applies to photos and videos")
+            from orga_drone.studio_grade_persistence import grade_write_guard
+            grade_write_guard(str(row["effect_settings"] or ""))
             current = hsl_adjust_from_effect_settings(str(row["effect_settings"] or ""))
             updated = parse_hsl_payload(payload, current)
             blob = dump_hsl_adjust(str(row["effect_settings"] or ""), updated)
@@ -3313,6 +4032,8 @@ class Database:
             )
             if kind not in {"photo", "video"}:
                 raise ValueError("colour wheels only apply to photos and videos")
+            from orga_drone.studio_grade_persistence import grade_write_guard
+            grade_write_guard(str(row["effect_settings"] or ""))
             current = color_wheels_from_effect_settings(
                 str(row["effect_settings"] or "")
             )
@@ -3370,6 +4091,8 @@ class Database:
             )
             if kind not in {"photo", "video"}:
                 raise ValueError("detail controls only apply to photos and videos")
+            from orga_drone.studio_grade_persistence import grade_write_guard
+            grade_write_guard(str(row["effect_settings"] or ""))
             current = detail_from_effect_settings(str(row["effect_settings"] or ""))
             updated = parse_detail_patch(payload, current)
             blob = dump_detail(str(row["effect_settings"] or ""), updated)
@@ -3430,6 +4153,8 @@ class Database:
             )
             if kind not in {"photo", "video"}:
                 raise ValueError("quick looks only apply to photos and videos")
+            from orga_drone.studio_grade_persistence import grade_write_guard
+            grade_write_guard(str(row["effect_settings"] or ""))
             look_id = parse_look_payload(payload)
             blob = str(row["effect_settings"] or "")
             if look_id:
@@ -3489,6 +4214,8 @@ class Database:
             )
             if kind not in {"photo", "video"}:
                 raise ValueError("color look only applies to photos and videos")
+            from orga_drone.studio_grade_persistence import grade_write_guard
+            grade_write_guard(str(row["effect_settings"] or ""))
             look = parse_color_look_payload(payload)
             blob = dump_color_look(str(row["effect_settings"] or ""), look)
             conn.execute(
@@ -3664,6 +4391,8 @@ class Database:
             )
             if kind != "video":
                 raise ValueError("saturation ramp only applies to video")
+            from orga_drone.studio_grade_persistence import grade_write_guard
+            grade_write_guard(str(row["effect_settings"] or ""))
             ramp = parse_saturation_ramp_payload(payload)
             blob = dump_saturation_ramp(str(row["effect_settings"] or ""), ramp)
             conn.execute(
@@ -3717,6 +4446,8 @@ class Database:
             )
             if kind != "video":
                 raise ValueError("color animation only applies to video")
+            from orga_drone.studio_grade_persistence import grade_write_guard
+            grade_write_guard(str(row["effect_settings"] or ""))
             anim = parse_color_animation_payload(payload)
             blob = dump_color_animation(str(row["effect_settings"] or ""), anim)
             conn.execute(
@@ -3730,6 +4461,168 @@ class Database:
             )
         items = {i.id: i for i in self.list_studio_items(project_id)}
         return items[studio_item_id]
+
+    def wrap_studio_grade(self, studio_item_id: int) -> StudioClip:
+        """Wrap legacy color keys into a canonical ``legacy-v1`` grade envelope.
+
+        Requires a verified pre-upgrade backup (``canonical-writes-enabled``).
+        Non-color effect keys stay at the root. Source media is never modified.
+        """
+        from orga_drone.studio_grade_persistence import (
+            require_writes_enabled,
+            wrap_legacy_to_canonical,
+        )
+
+        require_writes_enabled(self.path.parent)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id, project_id, effect_settings FROM studio_clips WHERE id = ?",
+                (studio_item_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("studio item not found")
+            project_id = int(row["project_id"])
+            document = wrap_legacy_to_canonical(str(row["effect_settings"] or ""))
+            blob = json.dumps(document, separators=(",", ":"), sort_keys=True)
+            conn.execute(
+                "UPDATE studio_clips SET effect_settings = ? WHERE id = ?",
+                (blob, studio_item_id),
+            )
+            now = datetime.now().isoformat(timespec="seconds")
+            conn.execute(
+                "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+        items = {i.id: i for i in self.list_studio_items(project_id)}
+        return items[studio_item_id]
+
+    def set_studio_canonical_grade(
+        self,
+        studio_item_id: int,
+        proposed: dict[str, object],
+        *,
+        expected_revision: int,
+        connection: sqlite3.Connection | None = None,
+    ) -> StudioClip:
+        """Publish one validated canonical grade document with a new revision."""
+        from orga_drone.studio_grade_model import read_grade
+        from orga_drone.studio_grade_persistence import (
+            publish_grade_document,
+            require_writes_enabled,
+        )
+
+        require_writes_enabled(self.path.parent)
+
+        def _write(conn: sqlite3.Connection) -> int:
+            row = conn.execute(
+                "SELECT id, project_id, effect_settings FROM studio_clips WHERE id = ?",
+                (studio_item_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("studio item not found")
+            project_id = int(row["project_id"])
+            current = read_grade(str(row["effect_settings"] or ""))
+            blob = publish_grade_document(
+                current, proposed, expected_revision=expected_revision
+            )
+            conn.execute(
+                "UPDATE studio_clips SET effect_settings = ? WHERE id = ?",
+                (blob, studio_item_id),
+            )
+            now = datetime.now().isoformat(timespec="seconds")
+            conn.execute(
+                "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+            return project_id
+
+        if connection is not None:
+            project_id = _write(connection)
+            items = {
+                i.id: i
+                for i in self.list_studio_items(project_id, connection=connection)
+            }
+            return items[studio_item_id]
+
+        with self.connect() as conn:
+            project_id = _write(conn)
+        items = {i.id: i for i in self.list_studio_items(project_id)}
+        return items[studio_item_id]
+
+    def convert_studio_grade_managed(
+        self,
+        studio_item_id: int,
+        *,
+        acknowledge_appearance_change: bool,
+    ) -> StudioClip:
+        """Convert legacy or wrapped-legacy clips to a neutral managed-sdr grade."""
+        from orga_drone.studio_grade_model import read_grade
+        from orga_drone.studio_grade_persistence import (
+            convert_legacy_to_managed,
+            publish_grade_document,
+            require_writes_enabled,
+        )
+
+        require_writes_enabled(self.path.parent)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT id, project_id, effect_settings FROM studio_clips WHERE id = ?",
+                (studio_item_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("studio item not found")
+            project_id = int(row["project_id"])
+            current_raw = str(row["effect_settings"] or "")
+            current = read_grade(current_raw)
+            document = convert_legacy_to_managed(
+                current_raw,
+                revision=1,
+                acknowledge_appearance_change=acknowledge_appearance_change,
+            )
+            if current.authority == "canonical":
+                blob = publish_grade_document(
+                    current, document, expected_revision=current.revision
+                )
+            else:
+                blob = json.dumps(document, separators=(",", ":"), sort_keys=True)
+                read_grade(blob)  # validate before publish
+            conn.execute(
+                "UPDATE studio_clips SET effect_settings = ? WHERE id = ?",
+                (blob, studio_item_id),
+            )
+            now = datetime.now().isoformat(timespec="seconds")
+            conn.execute(
+                "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                (now, project_id),
+            )
+        items = {i.id: i for i in self.list_studio_items(project_id)}
+        return items[studio_item_id]
+
+    def set_studio_speed_ramp(self, studio_item_id: int, value: object) -> StudioClip:
+        """Persist one source-anchored ramp without changing media or other effects."""
+        from orga_drone.studio_speed_ramp import KEY, parse_ramp
+
+        try:
+            row, project_id = self._video_clip_row(studio_item_id)
+        except ValueError as exc:
+            if "not found" in str(exc):
+                raise
+            raise ValueError("only video clips can use a speed ramp") from exc
+        if row["media_id"] is None or row["duration_s"] is None:
+            raise ValueError("speed ramp needs an available video with a known duration")
+        ramp = None if value is None else parse_ramp(value, media_duration_s=float(row["duration_s"]))
+        data = json.loads(str(row["effect_settings"] or "{}"))
+        if ramp is None:
+            data.pop(KEY, None)
+        else:
+            data[KEY] = ramp.as_dict()
+        data.pop("slow_bar", None)
+        with self.connect() as conn:
+            conn.execute("UPDATE studio_clips SET effect_settings = ?, playback_speed = 1 WHERE id = ?",
+                         (json.dumps(data, separators=(",", ":"), sort_keys=True), studio_item_id))
+            conn.execute("UPDATE studio_projects SET updated_at = ? WHERE id = ?",
+                         (datetime.now().isoformat(timespec="seconds"), project_id))
+        return next(item for item in self.list_studio_items(project_id) if item.id == studio_item_id)
 
     def _video_clip_row(self, studio_item_id: int) -> tuple[sqlite3.Row, int]:
         from orga_drone.studio_estimate import effective_kind
@@ -3931,7 +4824,9 @@ class Database:
                 ColorAnimation,
                 dump_color_animation,
             )
+            from orga_drone.studio_grade_persistence import grade_write_guard
 
+            grade_write_guard(settings)
             blob = dump_color_animation(settings, ColorAnimation())
         elif kind == "color":
             from orga_drone.studio_color_animation import (
@@ -3939,7 +4834,9 @@ class Database:
                 color_animation_from_effect_settings,
                 dump_color_animation,
             )
+            from orga_drone.studio_grade_persistence import grade_write_guard
 
+            grade_write_guard(settings)
             start_s, end_s = span()
             anim = color_animation_from_effect_settings(settings)
             if not anim.is_active:
@@ -3971,6 +4868,10 @@ class Database:
             )
         else:
             raise ValueError("unknown effect")
+        if kind == "slow":
+            data = json.loads(blob)
+            data.pop("speed_ramp", None)
+            blob = json.dumps(data, separators=(",", ":"), sort_keys=True)
         now = datetime.now().isoformat(timespec="seconds")
         with self.connect() as conn:
             if speed_value is None:
@@ -4430,6 +5331,10 @@ class Database:
             position = int(row["position"])
             ids: list[int] = [studio_item_id]
             now = datetime.now().isoformat(timespec="seconds")
+            clean_effects = json.loads(str(row["effect_settings"] or "{}"))
+            clean_effects.pop("speed_ramp", None)
+            conn.execute("UPDATE studio_clips SET effect_settings = ? WHERE id = ?",
+                         (json.dumps(clean_effects), studio_item_id))
             if len(segments) == 1:
                 conn.execute(
                     "UPDATE studio_clips SET playback_speed = ? WHERE id = ?",
@@ -4467,7 +5372,7 @@ class Database:
                 volume = float(row["volume"] if row["volume"] is not None else 1.0)
                 from orga_drone.studio_forward_loop import without_loop_to_soundtrack
 
-                original_effects = str(row["effect_settings"] or "{}")
+                original_effects = json.dumps(clean_effects)
                 copied_settings = without_loop_to_soundtrack(original_effects)
                 if copied_settings != original_effects:
                     conn.execute(
@@ -4530,6 +5435,7 @@ class Database:
         source_in_s: float,
         source_out_s: float,
         repeats: object,
+        connection: sqlite3.Connection | None = None,
     ) -> StudioClip:
         """Set a video in/out range and how many times that range plays.
 
@@ -4553,12 +5459,12 @@ class Database:
             raise ValueError("source out must be a number")
         start = float(source_in_s)
         end = float(source_out_s)
-        if start < 0 or end <= start:
+        if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
             raise ValueError("source out must be after source in")
         if end - start < MIN_SEGMENT_S:
             raise ValueError("section is too short")
 
-        with self.connect() as conn:
+        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
             row = conn.execute(
                 """SELECT s.id, s.project_id, s.item_kind, s.kind_snapshot,
                           s.effect_settings, s.media_path, s.filename_snapshot,
@@ -4630,7 +5536,7 @@ class Database:
                 "UPDATE studio_projects SET updated_at = ? WHERE id = ?",
                 (now, project_id),
             )
-        items = {i.id: i for i in self.list_studio_items(project_id)}
+        items = {i.id: i for i in self.list_studio_items(project_id, connection=connection)}
         return items[studio_item_id]
 
     def set_studio_forward_loop(
@@ -4891,24 +5797,33 @@ class Database:
             from orga_drone.studio_speed import coerce_playback_speed, timeline_offset_s
 
             original_settings = str(row["effect_settings"] or "{}")
+            from orga_drone.studio_speed_ramp import ramp_from_settings
+
+            ramp = ramp_from_settings(original_settings)
             speed = coerce_playback_speed(row["playback_speed"])
             left_len = float(left.source_out_s) - float(left.source_in_s)
             right_len = float(right.source_out_s) - float(right.source_in_s)
             # Overlay times are clip-local; ``local_cut_s`` is the source offset.
             left_settings, right_base = split_overlay_settings(
                 original_settings,
-                timeline_offset_s(float(local_cut_s), speed),
-                left_s=timeline_offset_s(left_len, speed),
-                right_s=timeline_offset_s(right_len, speed),
+                ramp.duration(rang.source_in_s, right.source_in_s) if ramp else timeline_offset_s(float(local_cut_s), speed),
+                left_s=ramp.duration(left.source_in_s, left.source_out_s) if ramp else timeline_offset_s(left_len, speed),
+                right_s=ramp.duration(right.source_in_s, right.source_out_s) if ramp else timeline_offset_s(right_len, speed),
             )
-            right_settings = shift_saturation_ramp_settings(
-                right_base,
-                float(local_cut_s),
-            )
-            right_settings = shift_color_animation_settings(
-                right_settings,
-                float(local_cut_s),
-            )
+            from orga_drone.studio_grade_persistence import is_canonical_effect_settings
+
+            if is_canonical_effect_settings(original_settings):
+                # Color keys live inside the grade envelope; preserve them opaque.
+                right_settings = right_base
+            else:
+                right_settings = shift_saturation_ramp_settings(
+                    right_base,
+                    float(local_cut_s),
+                )
+                right_settings = shift_color_animation_settings(
+                    right_settings,
+                    float(local_cut_s),
+                )
             from orga_drone.studio_forward_loop import without_loop_to_soundtrack
 
             # A cut makes two sections. The soundtrack loop stays a single

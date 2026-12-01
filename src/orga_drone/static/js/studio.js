@@ -1,8 +1,109 @@
 import "./studio-lut-webgl.js";
+import {
+  edgeSourceAfterRampDrag,
+  parseRamp,
+  rampAfterRegionDrag,
+  rampMediaTime,
+  rampRegions,
+  rampSource,
+  rampSpeed,
+  rampTime,
+  removeRampRegion,
+} from "./studio/speed-ramp.js";
+import { createSpeedRampEditor } from "./studio/speed-ramp-editor.js";
+import { blurRadiusPx, isOverlapType, wipeMask } from "./studio/transition-pack.js";
+import { createTimelapseEditor } from "./studio/timelapse-editor.js";
+import { createManagedColorEditor } from "./studio/managed-color-editor.js";
+import { bindSliderNumberPair } from "./studio/slider-number-sync.js";
+import {
+  isManagedWebglBakeMode,
+  managedBakeUrl,
+  managedGradeNeedsCpuPreviewStill,
+  probeManagedGpuCapabilities,
+} from "./studio/managed-gpu-adapter.js";
+import { fetchGrade, postGradeCommand } from "./studio/grade-api.js";
+import { createManagedGradePreviewCache } from "./studio/managed-grade-preview-cache.js";
+import { buildPreviewFrameUrl, quantizePreviewTime } from "./studio/preview-frame-url.js";
+import {
+  bumpOverlayRevision,
+  overlayRevisionOf,
+  recoverFailedOverlayRemoval,
+  rollbackOverlaysIfCurrent,
+  shouldApplyOverlayResponse,
+} from "./studio/overlay-persist.js";
+import {
+  applyDeletedMusicTrack,
+  bumpMusicPlaylistRevision,
+  filterResurrectedMusicTracks,
+  musicPlaylistRevisionOf,
+  resolveMusicDeleteSuccess,
+  shouldApplyMusicPlaylistResponse,
+} from "./studio/music-persist.js";
+import {
+  SFX_MAX_CLIPS,
+  audibleSfxDurationS,
+  applySfxPayload,
+  paintSfxWaveform,
+  renderSfxClips,
+  sfxAfterDrag,
+  sfxClipStyle,
+  sfxPreviewGain,
+} from "./studio/sfx-lane.js";
+import {
+  createTimedSelection,
+  isActiveTimedSelection,
+  isAudioTimedKind,
+  isEffectBarKind,
+  isMusicTimedKind,
+  isOverlayTimedKind,
+  persistTimedSelectionRemoval,
+  resolveDeleteAction,
+  shouldIgnoreDeleteShortcut,
+  timedEffectInspectorTab,
+  timedSelectionMatches,
+} from "./studio/timed-selection.js";
+import {
+  allowHtmlVideoAutoplay,
+  clampPreviewPlaybackRate,
+  rampNeedsSeekPreview,
+  shouldReconcileSeekSample,
+} from "./studio/timelapse.js";
+import { createColorCompare } from "./studio/color-compare.js";
+import { createCollageEditor } from "./studio/collage-editor.js?v=collage-looks-keep-1";
+import { createCollagePlayback } from "./studio/collage-playback.js?v=collage-looks-keep-1";
+import {
+  beginRequestToken,
+  buildColorGradeSummaryParts,
+  createSerialRequestQueue,
+  formatColorGradeSummary,
+  isCurrentRequestToken,
+  runLatestQueuedRequest,
+  shouldRefreshColorInspector,
+} from "./studio/color-workspace.js";
+import {
+  createColorScopesPanel,
+  createManagedPreviewScopeProducer,
+  createScopeTapController,
+  decodeJpegBytesToRgba,
+  managedPreviewTaggedCapturePlane,
+  probeScopeTapCapability,
+  quantizePreviewScopeTime,
+  SCOPE_TAP_IDS,
+} from "./studio/scopes/index.js";
+import {
+  mountControlUi,
+  createCanonicalApplier,
+  hasActiveControlGesture,
+} from "./studio/control-bridge.js";
 import { createExportUi } from "./studio/export.js";
+import { createPhotoStillExportUi } from "./studio/photo-still-export.js";
+import {
+  CONTEXT_PHOTO,
+  createEditingContextController,
+} from "./studio/editing-context.js";
 import { formatLaneTime, formatTemplate, formatTime } from "./studio/format.js";
 import { createProjectBrowser } from "./studio/project-browser.js";
-import { createDetailControls } from "./studio/inspector/detail.js";
+import { createDetailControls, readDetail, writeDetail } from "./studio/inspector/detail.js";
 import { createImageAdjustSaver } from "./studio/inspector/image-save.js";
 import {
   clipDisplayTitle,
@@ -18,6 +119,11 @@ import {
   evaluateLutWebglHandling,
   lutProxyPrepareKey as proxyPrepareKey,
 } from "./studio/proxy-policy.js";
+import {
+  proxyRelativeMediaTime,
+  playEndMediaTime,
+  mediaReachedPlayEnd,
+} from "./studio/proxy-loop-map.js";
 
 /**
  * Creator Studio UI.
@@ -39,6 +145,12 @@ import {
   const defaultProjectTitle = root.dataset.defaultTitle || "Your story";
   const msgTitleFailed = root.dataset.titleFailed || "Could not save project title.";
   let historyGesture = "";
+  let controlBridge = null;
+  let rampEditor = null;
+  let timelapseEditor = null;
+  let managedColorEditor = null;
+  let controlPendingWrites = 0;
+  let controlWriteFailed = false;
   const nativeFetch = window.fetch.bind(window);
 
   function syncHistoryButtons(undoEnabled, redoEnabled) {
@@ -57,13 +169,35 @@ import {
       }
       init = Object.assign({}, init || {}, { headers: headers });
     }
+    const controlUrl = String(input);
+    const controlMutation =
+      method !== "GET" &&
+      method !== "HEAD" &&
+      controlUrl.startsWith("/api/studio/") &&
+      !controlUrl.startsWith("/api/studio/control/") &&
+      !controlUrl.includes("/playback-proxy");
+    if (controlMutation) controlPendingWrites += 1;
     const response = nativeFetch(input, init);
+    if (controlMutation)
+      response.then(
+        (res) => {
+          controlPendingWrites -= 1;
+          if (!res.ok) controlWriteFailed = true;
+        },
+        () => {
+          controlPendingWrites -= 1;
+          controlWriteFailed = true;
+        }
+      );
     if (method !== "GET" && method !== "HEAD") {
-      response.then((res) => {
-        const canUndo = res.headers.get("X-Studio-Can-Undo");
-        if (canUndo == null) return;
-        syncHistoryButtons(canUndo === "1", res.headers.get("X-Studio-Can-Redo") === "1");
-      }, () => {});
+      response.then(
+        (res) => {
+          const canUndo = res.headers.get("X-Studio-Can-Undo");
+          if (canUndo == null) return;
+          syncHistoryButtons(canUndo === "1", res.headers.get("X-Studio-Can-Redo") === "1");
+        },
+        () => {}
+      );
     }
     return response;
   };
@@ -102,9 +236,10 @@ import {
   }
 
   async function applyStudioHistory(direction) {
-    const button = document.getElementById(
-      direction === "undo" ? "studio-undo" : "studio-redo"
-    );
+    // Drop an unfinished curve drag before history so pointerup cannot race Undo.
+    rampEditor?.cancel?.();
+    await rampEditor?.whenIdle?.();
+    const button = document.getElementById(direction === "undo" ? "studio-undo" : "studio-redo");
     if (!button || button.disabled) return;
     const res = await nativeFetch("/api/studio/history/" + direction, {
       method: "POST",
@@ -187,13 +322,17 @@ import {
   const msgReorderFailed = root.dataset.reorderFailed || "Could not save Studio order.";
   const msgDurationFailed = root.dataset.durationFailed || "Could not save photo duration.";
   const msgMusicFailed = root.dataset.musicFailed || "Could not save music settings.";
-  const msgMusicPickerUnavailable = root.dataset.musicPickerUnavailable || "Choosing music needs the desktop app.";
-  const msgMusicMissing = root.dataset.musicMissing || "The selected music file is no longer available.";
+  const msgMusicPickerUnavailable =
+    root.dataset.musicPickerUnavailable || "Choosing music needs the desktop app.";
+  const msgMusicMissing =
+    root.dataset.musicMissing || "The selected music file is no longer available.";
   const msgMusicLimit = root.dataset.musicLimit || "This story already has 8 soundtrack songs.";
   const msgMusicSongOf = root.dataset.musicSongOf || "Song {current} of {total}";
+  const msgFullscreen = root.dataset.fullscreenLabel || "Fullscreen";
+  const msgFullscreenLutBlocked =
+    root.dataset.fullscreenLutBlocked || "Fullscreen is too heavy with live color preview";
   const msgDragReorder = root.dataset.dragReorder || "Drag to reorder";
-  const msgDragMusicStart =
-    root.dataset.dragMusicStart || "Drag to set when the soundtrack starts";
+  const msgDragMusicStart = root.dataset.dragMusicStart || "Drag to set when the soundtrack starts";
   const labelSaved = root.dataset.savedLabel || "Saved";
   const labelUnsaved = root.dataset.unsavedLabel || "Unsaved changes";
   const labelPlay = root.dataset.labelPlay || "Play";
@@ -205,19 +344,33 @@ import {
     cut: root.dataset.transitionChipCut || root.dataset.transitionCut || "Cut",
     fade_black: root.dataset.transitionChipFadeBlack || "Fade",
     crossfade: root.dataset.transitionChipCrossfade || "Crossfade",
+    blur_dissolve: root.dataset.transitionChipBlurDissolve || "Blur dissolve",
+    soft_wipe_left: root.dataset.transitionChipSoftWipeLeft || "Soft wipe left",
+    soft_wipe_right: root.dataset.transitionChipSoftWipeRight || "Soft wipe right",
+    soft_wipe_up: root.dataset.transitionChipSoftWipeUp || "Soft wipe up",
+    soft_wipe_down: root.dataset.transitionChipSoftWipeDown || "Soft wipe down",
   };
   const kindLabels = {
     photo: root.dataset.kindPhoto || "Photo",
     video: root.dataset.kindVideo || "Video",
     title_card: root.dataset.kindTitleCard || "Title card",
+    collage: root.dataset.kindCollage || "Collage",
     unknown: root.dataset.kindUnknown || "Memory",
+  };
+  let collageEditor = null;
+  let photoStillExport = { sync() {} };
+  let editingContext = {
+    getContext: () => "story",
+    isPhoto: () => false,
+    isStory: () => true,
+    setContext() {},
+    refresh() {},
   };
   const msgBetween = root.dataset.transitionBetween || "Between {a} and {b}";
   const msgTransitionAria = root.dataset.transitionAria || "{type} between {a} and {b}";
   const msgTransitionNoRoom =
     root.dataset.transitionNoRoom || "Not enough clip length for this transition";
-  const msgTransitionLimit =
-    root.dataset.transitionLimit || "Up to {max}s with these clips";
+  const msgTransitionLimit = root.dataset.transitionLimit || "Up to {max}s with these clips";
   const msgStorySummary = root.dataset.storySummary || "{count} items · {duration}";
   const msgSectionFailed = root.dataset.sectionFailed || "Could not save the section.";
   const msgForwardLoopHint =
@@ -244,8 +397,7 @@ import {
     root.dataset.forwardLoopFilled ||
     "The rest of the story is already as long as the soundtrack, so this section is not extended.";
   const msgForwardLoopShort =
-    root.dataset.forwardLoopShort ||
-    "This section is too short to repeat through the soundtrack.";
+    root.dataset.forwardLoopShort || "This section is too short to repeat through the soundtrack.";
   const msgForwardLoopOther =
     root.dataset.forwardLoopOther || "Another clip already repeats to the soundtrack.";
   const msgForwardLoopFailed =
@@ -257,8 +409,7 @@ import {
     root.dataset.loopCinematicHint ||
     "Eases the end of each repetition into the start of the next. Both keep moving forward and keep the clip color settings. Roads, trees and other objects can appear doubled when the views differ. This is not an invisible loop. The soundtrack plays once and is not blended.";
   const msgLoopBlendClamped =
-    root.dataset.loopBlendClamped ||
-    "Blend is shortened to {seconds} s so it fits this section.";
+    root.dataset.loopBlendClamped || "Blend is shortened to {seconds} s so it fits this section.";
   const msgLoopTransitionShort =
     root.dataset.loopTransitionShort ||
     "This section is too short for a crossfade, so the joins stay hard cuts.";
@@ -272,23 +423,28 @@ import {
   const labelInspectorStory = root.dataset.inspectorStory || "Story";
   const labelInspectorMusic = root.dataset.inspectorMusic || "Music";
   const labelInStory = root.dataset.inStory || "In story";
-  const msgCutHint = root.dataset.cutHint || "Cut splits this video at the playhead. Source files stay unchanged.";
+  const msgCutHint =
+    root.dataset.cutHint || "Cut splits this video at the playhead. Source files stay unchanged.";
   const msgSpeedFailed = root.dataset.speedFailed || "Could not change speed.";
   const msgImageFailed = root.dataset.imageFailed || "Could not save image adjustments.";
   const msgHslFailed = root.dataset.hslFailed || "Could not save HSL color settings.";
   const msgColorWheelsFailed = root.dataset.colorWheelsFailed || "Could not save color grading.";
   const msgColorFailed = root.dataset.colorFailed || "Could not save the color look.";
   const msgColorLutFailed = root.dataset.colorLutFailed || "Could not import that .cube LUT.";
-  const msgColorLutMissing = root.dataset.colorLutMissing || "A LUT file is missing. Choose the .cube again, or clear the look.";
-  const msgColorLutAlready = root.dataset.colorLutAlready || 'This file is already in your library as "{name}".';
-  const msgColorLutRestored = root.dataset.colorLutRestored || 'The color file was restored in your library as "{name}".';
-  const msgColorLutMissingOption = root.dataset.colorLutMissingOption || "Unknown color file (missing)";
+  const msgColorLutMissing =
+    root.dataset.colorLutMissing ||
+    "A LUT file is missing. Choose the .cube again, or clear the look.";
+  const msgColorLutAlready =
+    root.dataset.colorLutAlready || 'This file is already in your library as "{name}".';
+  const msgColorLutRestored =
+    root.dataset.colorLutRestored || 'The color file was restored in your library as "{name}".';
+  const msgColorLutMissingOption =
+    root.dataset.colorLutMissingOption || "Unknown color file (missing)";
   const msgColorProfileNone = root.dataset.colorProfileNone || "No camera profile detected";
   const msgColorLutDuplicate =
     root.dataset.colorLutDuplicate ||
     "This file is already used in the other LUT stage. Choose a different file.";
-  const msgColorLutStageUsed =
-    root.dataset.colorLutStageUsed || "already used in the other stage";
+  const msgColorLutStageUsed = root.dataset.colorLutStageUsed || "already used in the other stage";
   const msgColorFileMissingSuffix = root.dataset.colorFileMissingSuffix || "(file missing)";
   let lutCatalog = [];
   try {
@@ -304,10 +460,14 @@ import {
   const msgLookFailed = root.dataset.lookFailed || "Could not apply that look.";
   const msgDetailFailed = root.dataset.detailFailed || "Could not save sharpen or denoise.";
   const msgBwFailed = root.dataset.bwFailed || "Could not save the color change.";
-  let compareBeforeAfter = false;
+  let colorComparison = null;
+  let colorScopes = null;
+  let colorScopeTap = null;
+  let colorScopePreviewProducer = null;
   const msgOverlayFailed = root.dataset.overlayFailed || "Could not save overlays.";
   const msgOverlayMissing = root.dataset.overlayMissing || "Overlay image is missing.";
-  const msgOverlayClamped = root.dataset.overlayClamped || "Overlay timing was shortened to fit this clip.";
+  const msgOverlayClamped =
+    root.dataset.overlayClamped || "Overlay timing was shortened to fit this clip.";
   const msgOverlayLimit = root.dataset.overlayLimit || "This clip already has 8 overlays.";
   const msgMapFailed = root.dataset.mapFailed || "Could not save the flight map.";
   const msgMapEmpty = root.dataset.mapEmpty || "No GPS for this clip.";
@@ -353,6 +513,33 @@ import {
   };
   let selectedOverlayId = null;
   let overlaySaveChain = Promise.resolve();
+  const overlayRevisions = new Map();
+  /** clipId:overlayId → revision of the latest optimistic removal for that overlay. */
+  const overlayRemovalRevisions = new Map();
+  /** Project soundtrack playlist mutation counter (single shared revision). */
+  const musicPlaylistRevision = { value: 0 };
+  /** Track ids removed by a successful DELETE — blocks stale payload resurrection. */
+  const musicRemovedIds = new Set();
+  /** In-flight DELETE ids — avoids duplicate removals of the same track. */
+  const musicDeleteInFlight = new Set();
+
+  function overlayRemovalKey(studioId, overlayId) {
+    return `${String(studioId || "")}:${String(overlayId || "")}`;
+  }
+
+  function noteOverlayRemoval(studioId, overlayId, revision) {
+    overlayRemovalRevisions.set(overlayRemovalKey(studioId, overlayId), Number(revision) || 0);
+  }
+
+  function clearOverlayRemovalNote(studioId, overlayId) {
+    overlayRemovalRevisions.delete(overlayRemovalKey(studioId, overlayId));
+  }
+
+  function newerOverlayRemovalRevision(studioId, overlayId, mutationRevision) {
+    const recorded = overlayRemovalRevisions.get(overlayRemovalKey(studioId, overlayId));
+    if (recorded == null) return null;
+    return Number(recorded) > Number(mutationRevision) ? recorded : null;
+  }
 
   let dragCard = null;
   let dragOrderBefore = null;
@@ -362,7 +549,9 @@ import {
   let playheadWasPlaying = false;
   let wallClockRaf = 0;
   let wallClockLastMs = 0;
+  let lastSeekSampleMs = 0;
   let suppressVideoClock = false;
+  let crossfadePreloadId = null;
   let videoLoopIndex = 0;
   let loopSeeking = false;
   let loadedVideoSrc = "";
@@ -371,16 +560,22 @@ import {
 
   const COLOR_MODE_KEY = "orga-drone.studio.color-mode";
 
+  function normalizeColorMode(raw) {
+    const value = String(raw || "").toLowerCase();
+    if (value === "pro" || value === "expert") return "pro";
+    return "creative";
+  }
+
   function readColorModePreference() {
     try {
-      return window.localStorage.getItem(COLOR_MODE_KEY) === "expert" ? "expert" : "standard";
+      return normalizeColorMode(window.localStorage.getItem(COLOR_MODE_KEY));
     } catch (_) {
-      return "standard";
+      return "creative";
     }
   }
 
   function applyColorModePreference(mode, { persist = false } = {}) {
-    const next = mode === "expert" ? "expert" : "standard";
+    const next = normalizeColorMode(mode);
     const panel = document.getElementById("inspector-image-panel");
     if (panel) panel.dataset.imageMode = next;
     document.querySelectorAll("[data-image-mode]").forEach((button) => {
@@ -535,11 +730,16 @@ import {
     if (raw === "" || raw == null) {
       if (clip.dataset.kind === "photo") return defaultPhotoDuration;
       if (clip.dataset.kind === "title_card") return 3;
+      if (clip.dataset.kind === "collage") {
+        const collageDur = Number(clip.dataset.collageDuration);
+        return Number.isFinite(collageDur) && collageDur > 0 ? collageDur : 5;
+      }
       return 0;
     }
     const n = Number(raw);
     if (Number.isFinite(n) && n > 0) return n;
     if (clip.dataset.kind === "title_card") return 3;
+    if (clip.dataset.kind === "collage") return 5;
     return 0;
   }
 
@@ -596,7 +796,9 @@ import {
     if (zoom <= 1.001) return null;
     const dur = Math.max(0.05, sourceDurationS(clip));
     const stored = readStoredBar(clip, "zoomBar");
-    return stored ? { start: stored.start, end: Math.min(dur, stored.end), zoom } : { start: 0, end: dur, zoom };
+    return stored
+      ? { start: stored.start, end: Math.min(dur, stored.end), zoom }
+      : { start: 0, end: dur, zoom };
   }
 
   function slowBarOf(clip) {
@@ -612,6 +814,8 @@ import {
   }
 
   function speedAtSource(clip, offset) {
+    const ramp = speedRampOf(clip);
+    if (ramp) return rampSpeed(ramp, sourceInS(clip) + offset);
     const bar = slowBarOf(clip);
     if (!bar) return playbackSpeed(clip);
     if (offset >= bar.start - 0.001 && offset <= bar.end + 0.001) return bar.speed;
@@ -619,6 +823,12 @@ import {
   }
 
   function sourceToStory(clip, offset) {
+    const ramp = speedRampOf(clip);
+    if (ramp)
+      return Math.max(
+        0,
+        rampTime(ramp, sourceInS(clip) + Math.max(0, offset)) - rampTime(ramp, loopPlayInS(clip))
+      );
     const bar = slowBarOf(clip);
     const off = Math.max(0, offset);
     if (!bar || playbackSpeed(clip) < 0.999) return off / playbackSpeed(clip);
@@ -628,6 +838,9 @@ import {
   }
 
   function storyToSource(clip, localS) {
+    const ramp = speedRampOf(clip);
+    if (ramp)
+      return rampSource(ramp, localS, loopPlayInS(clip), loopPlayOutS(clip)) - sourceInS(clip);
     const bar = slowBarOf(clip);
     const local = Math.max(0, localS);
     if (!bar || playbackSpeed(clip) < 0.999) return local * playbackSpeed(clip);
@@ -638,6 +851,13 @@ import {
   }
 
   let clipAudio = null;
+  function speedRampOf(clip) {
+    try {
+      return parseRamp(JSON.parse(clip?.dataset.speedRamp || "null"));
+    } catch (_) {
+      return null;
+    }
+  }
   function clipAudioEl() {
     if (clipAudio) return clipAudio;
     clipAudio = document.createElement("audio");
@@ -654,7 +874,7 @@ import {
       return;
     }
     const offset = clipOffsetFromMediaTime(clip, video.currentTime || 0, sourceInS(clip));
-    const slow = speedAtSource(clip, offset) < 0.999;
+    const slow = !!speedRampOf(clip) || speedAtSource(clip, offset) < 0.999;
     const stream = clip.dataset.streamUrl || "";
     const proxy = clip.dataset.hasProxy === "1";
     const range = audioPlacement(clip);
@@ -672,9 +892,10 @@ import {
     if (range.custom) {
       video.muted = true;
       const speed = playbackSpeed(clip) || 1;
-      const story = slowBarOf(clip) && playbackSpeed(clip) >= 0.999
-        ? sourceToStory(clip, offset)
-        : offset / speed;
+      const story =
+        slowBarOf(clip) && playbackSpeed(clip) >= 0.999
+          ? sourceToStory(clip, offset)
+          : offset / speed;
       const into = story - range.place;
       if (!stream || into < -0.03 || into > range.story + 0.03) {
         audio.pause();
@@ -686,7 +907,11 @@ import {
       }
       const target = range.sourceIn + Math.max(0, into) * speed;
       if (Math.abs((audio.currentTime || 0) - target) > 0.35) {
-        try { audio.currentTime = target; } catch (_) { /* seek while loading */ }
+        try {
+          audio.currentTime = target;
+        } catch (_) {
+          /* seek while loading */
+        }
       }
       audio.volume = state.volume;
       if (video.paused) audio.pause();
@@ -707,7 +932,11 @@ import {
       }
       const target = sourceInS(clip) + offset;
       if (Math.abs((audio.currentTime || 0) - target) > 0.35) {
-        try { audio.currentTime = target; } catch (_) { /* seek while loading */ }
+        try {
+          audio.currentTime = target;
+        } catch (_) {
+          /* seek while loading */
+        }
       }
       audio.volume = state.volume;
       if (video.paused) audio.pause();
@@ -722,12 +951,20 @@ import {
   function applyClipPlayback(video, clip) {
     if (!video) return;
     let speed = clip ? playbackSpeed(clip) : 1;
-    if (clip && video === previewVideo && clip.dataset.kind === "video") {
-      const offset = Math.max(0, (video.currentTime || 0) - sourceInS(clip));
-      if (slowBarOf(clip) && playbackSpeed(clip) >= 0.999) speed = speedAtSource(clip, offset);
+    if (clip && clip.dataset.kind === "video") {
+      const ramp = speedRampOf(clip);
+      const relative = video.getAttribute("src") === lutProxySrcFor(clip);
+      const absolute = relative
+        ? sourceInS(clip) + Math.max(0, video.currentTime || 0)
+        : Math.max(0, video.currentTime || 0);
+      if (ramp) speed = rampSpeed(ramp, absolute);
+      else if (slowBarOf(clip) && playbackSpeed(clip) >= 0.999) {
+        speed = speedAtSource(clip, Math.max(0, absolute - sourceInS(clip)));
+      }
     }
     try {
-      if (video.playbackRate !== speed) video.playbackRate = speed;
+      const applied = clampPreviewPlaybackRate(speed);
+      if (video.playbackRate !== applied) video.playbackRate = applied;
     } catch (_) {
       /* ignore unsupported rates */
     }
@@ -764,6 +1001,8 @@ import {
   function onePlayS(clip) {
     if (!clip) return 0;
     const source = Math.max(0, loopPlayOutS(clip) - loopPlayInS(clip));
+    const ramp = speedRampOf(clip);
+    if (ramp) return rampTime(ramp, loopPlayOutS(clip)) - rampTime(ramp, loopPlayInS(clip));
     const speed = playbackSpeed(clip);
     return speed > 0 ? source / speed : source;
   }
@@ -835,6 +1074,7 @@ import {
   }
 
   function sectionCycleS(clip) {
+    if (speedRampOf(clip)) return onePlayS(clip);
     if (forwardLoopActive(clip) || (clip && clip.dataset.loopMatchState === "ok")) {
       const story = onePlayS(clip);
       if (story > 0.001) return story;
@@ -857,7 +1097,14 @@ import {
       const story = clipDuration(clip);
       const local = Math.max(0, Number(localS) || 0);
       if (!spans.length || !(story > 0)) {
-        return { index: 0, offset: local, atEnd: false, blending: false, progress: 0, incomingOffset: 0 };
+        return {
+          index: 0,
+          offset: local,
+          atEnd: false,
+          blending: false,
+          progress: 0,
+          incomingOffset: 0,
+        };
       }
       const starts = forwardLoopStarts(spans, overlap);
       if (local >= story - 0.001) {
@@ -926,12 +1173,32 @@ import {
     return sectionPoint(clip, localS).offset;
   }
 
+  function playSourceOffset(clip, localS) {
+    const offset = storyToSource(clip, localS);
+    return speedRampOf(clip) ? offset - (loopPlayInS(clip) - sourceInS(clip)) : offset;
+  }
+
+  function secondaryVideoTarget(clip, localS, src) {
+    const ramp = speedRampOf(clip);
+    const proxySrc = lutProxySrcFor(clip);
+    const proxyActive = !!(proxySrc && src === proxySrc);
+    if (ramp)
+      return rampMediaTime(
+        ramp,
+        localS,
+        loopPlayInS(clip),
+        loopPlayOutS(clip),
+        proxyActive ? sourceInS(clip) : 0
+      );
+    return proxyRelativeMediaTime(proxyActive, loopPlayInS(clip), playSourceOffset(clip, localS));
+  }
+
   function totalDuration() {
     const list = clips();
     let total = 0;
     list.forEach((clip, index) => {
       total += clipDuration(clip);
-      if (index < list.length - 1 && (clip.dataset.appliedType || "cut") === "crossfade") {
+      if (index < list.length - 1 && isOverlapType(clip.dataset.appliedType || "cut")) {
         total -= Number(clip.dataset.appliedDuration) || 0;
       }
     });
@@ -945,10 +1212,7 @@ import {
   function clipOccupancyS(clip, index, listLength) {
     // Same last-clip rule as totalDuration(): only a non-last Crossfade shrinks occupancy.
     let duration = clipDuration(clip);
-    if (
-      index < listLength - 1 &&
-      (clip.dataset.appliedType || "cut") === "crossfade"
-    ) {
+    if (index < listLength - 1 && isOverlapType(clip.dataset.appliedType || "cut")) {
       duration -= Number(clip.dataset.appliedDuration) || 0;
     }
     return Math.max(0, duration);
@@ -994,15 +1258,33 @@ import {
   }
 
   let selectedEffectBar = null;
+  let timedSelection = null;
+  let overlayBarDragging = false;
+
+  function clearTimedSelection() {
+    timedSelection = null;
+    // Keep legacy drag chrome in sync so Delete cannot target a prior clip.
+    selectedEffectBar = null;
+  }
 
   function effectLabel(kind) {
     const lane = document.getElementById("studio-effect-lane");
     if (!lane) return kind;
     if (kind === "zoom") return lane.dataset.labelZoom || "Zoom";
     if (kind === "color") return lane.dataset.labelColor || "Color";
+    if (kind === "ramp") return lane.dataset.labelRamp || "Speed ramp";
     if (kind === "blur") return lane.dataset.labelBlur || "Blur";
     if (kind === "pixelate") return lane.dataset.labelPixelate || "Pixelate";
     return lane.dataset.labelSlow || "Slow motion";
+  }
+
+  function overlayBarLabel(overlay) {
+    if (!overlay) return "Overlay";
+    if (overlay.kind === "text") {
+      const text = String(overlay.text || "").trim();
+      if (text) return text.length > 18 ? `${text.slice(0, 17)}…` : text;
+    }
+    return overlayLabel(overlay);
   }
 
   function layoutEffectBars() {
@@ -1029,8 +1311,33 @@ import {
     videos.forEach((clip) => {
       const left = Number.parseFloat(clip.style.left) || 0;
       const bars = [];
+      const rampBar = speedRampOf(clip);
+      if (rampBar) {
+        const regions = rampRegions(rampBar);
+        const sourceIn = sourceInS(clip);
+        const dur = Math.max(0.05, sourceDurationS(clip));
+        const rampLabel = effectLabel("ramp");
+        regions.forEach((region, regionIndex) => {
+          const start = Math.max(0, Math.min(dur, region.start - sourceIn));
+          const end = Math.max(start, Math.min(dur, region.end - sourceIn));
+          bars.push({
+            kind: "ramp",
+            id: region.id,
+            start,
+            end: Math.max(start + 0.05, end),
+            label: regions.length > 1 ? `${rampLabel} ${regionIndex + 1}` : rampLabel,
+          });
+        });
+      }
       const zoom = zoomBarOf(clip);
-      if (zoom) bars.push({ kind: "zoom", id: "", start: zoom.start, end: zoom.end, label: `${effectLabel("zoom")} ${zoom.zoom.toFixed(2).replace(/0$/, "").replace(/\.0$/, "")}×` });
+      if (zoom)
+        bars.push({
+          kind: "zoom",
+          id: "",
+          start: zoom.start,
+          end: zoom.end,
+          label: `${effectLabel("zoom")} ${zoom.zoom.toFixed(2).replace(/0$/, "").replace(/\.0$/, "")}×`,
+        });
       readMasks(clip).forEach((mask) => {
         const dur = Math.max(0.05, sourceDurationS(clip));
         const start = mask.start_s == null ? 0 : Number(mask.start_s);
@@ -1038,7 +1345,15 @@ import {
         bars.push({ kind: mask.effect, id: mask.id, start, end, label: effectLabel(mask.effect) });
       });
       const slow = slowBarOf(clip);
-      if (slow) bars.push({ kind: "slow", id: "", start: slow.start, end: slow.end, speed: slow.speed, label: `${effectLabel("slow")} ${slow.speed}×` });
+      if (slow)
+        bars.push({
+          kind: "slow",
+          id: "",
+          start: slow.start,
+          end: slow.end,
+          speed: slow.speed,
+          label: `${effectLabel("slow")} ${slow.speed}×`,
+        });
       const colorAnim = readColorAnimation(clip);
       if (colorAnim && colorAnim.keys && colorAnim.keys.length >= 2) {
         const start = Number(colorAnim.bar && colorAnim.bar.start_s);
@@ -1046,7 +1361,7 @@ import {
         if (Number.isFinite(start) && Number.isFinite(end) && end - start >= 0.05) {
           const presetName = colorAnim.preset_id
             ? colorAnimPresetLabel(colorAnim.preset_id)
-            : (root.dataset.colorAnimCustom || "Custom points");
+            : root.dataset.colorAnimCustom || "Custom points";
           bars.push({
             kind: "color",
             id: "",
@@ -1056,19 +1371,37 @@ import {
           });
         }
       }
-      bars.forEach((bar, index) => {
-        const storyStart = sourceToStory(clip, bar.start);
-        const storyEnd = sourceToStory(clip, bar.end);
+      // Overlays use story-local start_s/end_s (clip duration / section cycle).
+      readOverlays(clip).forEach((overlay) => {
+        const start = Number(overlay.start_s);
+        const end = Number(overlay.end_s);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end - start < 0.05) return;
+        bars.push({
+          kind: "overlay",
+          id: overlay.id,
+          start,
+          end,
+          effect: overlay.kind,
+          coord: "story",
+          label: overlayBarLabel(overlay),
+        });
+      });
+      let nextRow = 0;
+      let rampRow = null;
+      bars.forEach((bar) => {
+        const row = bar.kind === "ramp" ? (rampRow ?? (rampRow = nextRow++)) : nextRow++;
+        const storyStart = bar.coord === "story" ? bar.start : sourceToStory(clip, bar.start);
+        const storyEnd = bar.coord === "story" ? bar.end : sourceToStory(clip, bar.end);
         const el = document.createElement("button");
         el.type = "button";
         el.className = "studio-effect-bar";
         const step = effectBarPx + effectBarGapPx;
         el.style.left = `${left + storyStart * pps}px`;
         el.style.width = `${Math.max(12, (storyEnd - storyStart) * pps)}px`;
-        el.style.top = `${effectBarGapPx + index * step}px`;
+        el.style.top = `${effectBarGapPx + row * step}px`;
         el.style.height = `${effectBarPx}px`;
         el.dataset.kind = bar.kind === "blur" || bar.kind === "pixelate" ? "mask" : bar.kind;
-        el.dataset.effect = bar.kind;
+        el.dataset.effect = bar.effect || bar.kind;
         el.dataset.maskId = bar.id;
         el.dataset.studioId = clip.dataset.studioId || "";
         el.dataset.speed = bar.speed ? String(bar.speed) : "";
@@ -1078,16 +1411,60 @@ import {
         const edgeOut = document.createElement("span");
         edgeOut.className = "studio-effect-edge studio-effect-edge-out";
         el.append(edgeIn, edgeOut);
-        if (selectedEffectBar && selectedEffectBar.studioId === el.dataset.studioId && selectedEffectBar.kind === el.dataset.kind && selectedEffectBar.id === el.dataset.maskId) {
+        if (
+          timedSelectionMatches(
+            timedSelection,
+            el.dataset.kind,
+            el.dataset.studioId,
+            el.dataset.maskId || ""
+          ) ||
+          (selectedEffectBar &&
+            selectedEffectBar.studioId === el.dataset.studioId &&
+            selectedEffectBar.kind === el.dataset.kind &&
+            selectedEffectBar.id === el.dataset.maskId)
+        ) {
           el.classList.add("is-selected");
         }
-        el.addEventListener("pointerdown", (event) => onEffectPointerDown(event, el, clip));
+        if (bar.kind === "ramp") {
+          const keys = lane.dataset.rampKeys || "";
+          if (keys) {
+            el.title = keys;
+            el.setAttribute(
+              "aria-keyshortcuts",
+              "ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight Alt+ArrowLeft Alt+ArrowRight"
+            );
+            el.setAttribute("aria-label", `${bar.label}. ${keys}`);
+          }
+          el.addEventListener("pointerdown", (event) => onRampPointerDown(event, el, clip));
+          el.addEventListener("keydown", (event) => onRampKeyDown(event, clip, el));
+          el.addEventListener("contextmenu", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            showTimedEffectMenu(event, clip, "ramp", el.dataset.maskId || "", el);
+          });
+        } else if (bar.kind === "overlay") {
+          el.addEventListener("pointerdown", (event) => onOverlayBarPointerDown(event, el, clip));
+          el.addEventListener("contextmenu", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            showTimedEffectMenu(event, clip, "overlay", el.dataset.maskId || "", el);
+          });
+        } else {
+          el.addEventListener("pointerdown", (event) => onEffectPointerDown(event, el, clip));
+          el.addEventListener("contextmenu", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            showTimedEffectMenu(event, clip, el.dataset.kind, el.dataset.maskId || "", el);
+          });
+        }
         lane.appendChild(el);
-        stack = Math.max(stack, index + 1);
+        stack = Math.max(stack, row + 1);
       });
     });
     const step = effectBarPx + effectBarGapPx;
     lane.style.minHeight = `${effectBarGapPx + stack * step}px`;
+    if (label) label.style.minHeight = lane.style.minHeight;
+    rampEditor?.layout(lane);
     if (label) label.style.minHeight = lane.style.minHeight;
   }
 
@@ -1101,7 +1478,8 @@ import {
       const sourceIn = Number(parsed.source_in_s);
       const sourceOut = Number(parsed.source_out_s);
       const place = Number(parsed.place_s);
-      if (!Number.isFinite(sourceIn) || !Number.isFinite(sourceOut) || sourceOut - sourceIn < 0.05) return null;
+      if (!Number.isFinite(sourceIn) || !Number.isFinite(sourceOut) || sourceOut - sourceIn < 0.05)
+        return null;
       return { sourceIn, sourceOut, place: Number.isFinite(place) ? place : 0 };
     } catch (_) {
       return null;
@@ -1140,17 +1518,91 @@ import {
     bar.dataset.studioId = clip.dataset.studioId || "";
     bar.setAttribute("aria-label", clip.dataset.filename || "Audio");
     bar.textContent = clip.dataset.filename || "";
+    if (timedSelectionMatches(timedSelection, "audio", clip.dataset.studioId || "", "")) {
+      bar.classList.add("is-selected");
+    }
     const edgeIn = document.createElement("span");
     edgeIn.className = "studio-clip-audio-edge studio-clip-audio-edge-in";
     const edgeOut = document.createElement("span");
     edgeOut.className = "studio-clip-audio-edge studio-clip-audio-edge-out";
     bar.append(edgeIn, edgeOut);
     bar.addEventListener("pointerdown", (event) => onAudioPointerDown(event, bar, clip));
+    bar.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      showTimedAudioMenu(event, clip, bar);
+    });
     bar.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
     });
     return bar;
+  }
+
+  function selectTimedClipAudio(clip, { focusInspector = false, relayout = true } = {}) {
+    if (!clip || clip.dataset.kind !== "video") return null;
+    const selection = createTimedSelection({
+      kind: "audio",
+      clipId: clipId(clip),
+      id: "",
+    });
+    if (!selection) return null;
+    suppressTimelineClick = true;
+    window.setTimeout(() => {
+      suppressTimelineClick = false;
+    }, 0);
+    const already =
+      state.selected &&
+      state.selected.type === "clip" &&
+      String(state.selected.id) === String(clipId(clip));
+    if (!already) selectClip(clipId(clip), { movePlayhead: false });
+    timedSelection = selection;
+    selectedEffectBar = null;
+    setInspectorTab("clip");
+    const panel = document.getElementById("inspector-clip");
+    panel?.scrollIntoView({ block: "nearest" });
+    if (focusInspector) {
+      window.setTimeout(() => {
+        const focus =
+          panel?.querySelector(
+            "#inspector-source-in, #inspector-section-repeats, #studio-volume"
+          ) || document.getElementById("studio-volume");
+        if (focus && typeof focus.focus === "function") focus.focus();
+      }, 0);
+    }
+    if (relayout) layoutClipAudio();
+    else {
+      document
+        .querySelectorAll(".studio-clip-audio-bar.is-selected")
+        .forEach((node) => node.classList.remove("is-selected"));
+    }
+    return selection;
+  }
+
+  function showTimedAudioMenu(event, clip, returnTarget) {
+    selectTimedClipAudio(clip, { focusInspector: false, relayout: true });
+    const removeItem = document.getElementById("studio-clip-menu-remove");
+    const mergeItem = document.getElementById("studio-clip-menu-merge");
+    const uncutItem = document.getElementById("studio-clip-menu-uncut");
+    const reuseItem = document.getElementById("studio-clip-menu-reuse");
+    const editItem = document.getElementById("studio-clip-menu-edit");
+    const rampRemoveItem = document.getElementById("studio-clip-menu-remove-ramp");
+    const effectRemoveItem = document.getElementById("studio-clip-menu-remove-effect");
+    if (removeItem) removeItem.hidden = true;
+    if (reuseItem) reuseItem.hidden = true;
+    if (mergeItem) mergeItem.hidden = true;
+    if (uncutItem) uncutItem.hidden = true;
+    if (rampRemoveItem) rampRemoveItem.hidden = true;
+    // Embedded source audio has no supported removal — Edit only.
+    if (effectRemoveItem) effectRemoveItem.hidden = true;
+    if (editItem) {
+      editItem.hidden = false;
+      editItem.dataset.studioId = clipId(clip);
+      editItem.dataset.timedKind = "audio";
+      editItem.dataset.timedId = "";
+    }
+    setClipMenuReason("");
+    showClipMenu(event.clientX, event.clientY, returnTarget || clip);
   }
 
   function layoutClipAudio() {
@@ -1193,11 +1645,12 @@ import {
     event.stopPropagation();
     suppressTimelineClick = true;
     const edge = event.target.closest ? event.target.closest(".studio-clip-audio-edge") : null;
-    const mode = edge && edge.classList.contains("studio-clip-audio-edge-in")
-      ? "start"
-      : edge && edge.classList.contains("studio-clip-audio-edge-out")
-        ? "end"
-        : "move";
+    const mode =
+      edge && edge.classList.contains("studio-clip-audio-edge-in")
+        ? "start"
+        : edge && edge.classList.contains("studio-clip-audio-edge-out")
+          ? "end"
+          : "move";
     const origin = audioPlacement(clip);
     const originLeft = Number.parseFloat(el.style.left) || 0;
     const startX = event.clientX;
@@ -1205,7 +1658,20 @@ import {
     const speed = playbackSpeed(clip) || 1;
     const group = "audio" + String(event.pointerId || Date.now());
     pausePlayback();
-    selectClip(clip.dataset.studioId, { movePlayhead: false });
+    const already =
+      state.selected &&
+      state.selected.type === "clip" &&
+      String(state.selected.id) === String(clip.dataset.studioId) &&
+      timedSelectionMatches(timedSelection, "audio", clip.dataset.studioId || "", "");
+    selectTimedClipAudio(clip, { focusInspector: false, relayout: !already });
+    if (!already) {
+      const fresh = document.querySelector(
+        `.studio-clip-audio-bar[data-studio-id="${CSS.escape(String(clip.dataset.studioId || ""))}"]`
+      );
+      if (fresh) el = fresh;
+    } else {
+      el.classList.add("is-selected");
+    }
     const move = (ev) => {
       const deltaStory = (ev.clientX - startX) / pps;
       let sourceIn = origin.sourceIn;
@@ -1217,11 +1683,17 @@ import {
         place = origin.place + deltaStory;
         place = Math.max(Math.min(0, 0.05 - span), Math.min(Math.max(0, limit - 0.05), place));
       } else if (mode === "start") {
-        const next = Math.max(origin.sourceIn, Math.min(origin.sourceOut - 0.05, origin.sourceIn + deltaStory * speed));
+        const next = Math.max(
+          origin.sourceIn,
+          Math.min(origin.sourceOut - 0.05, origin.sourceIn + deltaStory * speed)
+        );
         place = origin.place + (next - origin.sourceIn) / speed;
         sourceIn = next;
       } else {
-        sourceOut = Math.max(origin.sourceIn + 0.05, Math.min(origin.sourceOut, origin.sourceOut + deltaStory * speed));
+        sourceOut = Math.max(
+          origin.sourceIn + 0.05,
+          Math.min(origin.sourceOut, origin.sourceOut + deltaStory * speed)
+        );
       }
       const story = Math.max(0.05, (sourceOut - sourceIn) / speed);
       el.style.left = `${originLeft + (place - origin.place) * pps}px`;
@@ -1240,7 +1712,8 @@ import {
       const sourceIn = Number(el.dataset.draftIn);
       const sourceOut = Number(el.dataset.draftOut);
       const place = Number(el.dataset.draftPlace);
-      if (!Number.isFinite(sourceIn) || !Number.isFinite(sourceOut) || !Number.isFinite(place)) return;
+      if (!Number.isFinite(sourceIn) || !Number.isFinite(sourceOut) || !Number.isFinite(place))
+        return;
       if (
         Math.abs(sourceIn - origin.sourceIn) < 0.001 &&
         Math.abs(sourceOut - origin.sourceOut) < 0.001 &&
@@ -1285,39 +1758,376 @@ import {
     applyClipPlayback(previewVideo, clip);
   }
 
+  function effectBarSelector(kind, clipIdValue, id = "") {
+    const mask = id ? `[data-mask-id="${CSS.escape(String(id))}"]` : "";
+    return `.studio-effect-bar[data-kind="${CSS.escape(String(kind))}"][data-studio-id="${CSS.escape(String(clipIdValue))}"]${mask}`;
+  }
+
+  function timedEffectStillPresent(clip, selection) {
+    if (!clip || !selection) return false;
+    if (selection.kind === "ramp") {
+      const ramp = speedRampOf(clip);
+      if (!ramp) return false;
+      if (!selection.id) return true;
+      return rampRegions(ramp).some((region) => region.id === selection.id);
+    }
+    if (selection.kind === "zoom") return Boolean(zoomBarOf(clip));
+    if (selection.kind === "slow") return Boolean(slowBarOf(clip));
+    if (selection.kind === "color") {
+      const anim = readColorAnimation(clip);
+      return Boolean(anim && anim.keys && anim.keys.length >= 2);
+    }
+    if (selection.kind === "mask") {
+      return readMasks(clip).some((mask) => String(mask.id) === String(selection.id));
+    }
+    if (selection.kind === "overlay") {
+      return readOverlays(clip).some((overlay) => String(overlay.id) === String(selection.id));
+    }
+    return false;
+  }
+
+  function openTimedEffectInspector(clip, kind, { focusInspector = false } = {}) {
+    const tab = timedEffectInspectorTab(kind);
+    setInspectorTab(tab);
+    let panel = null;
+    let focusQuery = null;
+    if (kind === "zoom") {
+      panel = document.getElementById("inspector-frame");
+      focusQuery = "#inspector-frame-zoom";
+      fillFrame(clip);
+    } else if (kind === "mask") {
+      panel = document.getElementById("inspector-masks");
+      focusQuery = "#inspector-masks button, #mask-list button, #inspector-masks input";
+      try {
+        fillMaskInspector(clip);
+      } catch (_) {
+        /* Preview handles still follow selectedMaskId. */
+      }
+      drawPrivacyMasks();
+    } else if (kind === "slow") {
+      panel = document.getElementById("inspector-speed");
+      focusQuery = '#inspector-speed [data-speed="0.5"], #inspector-speed-in';
+    } else if (kind === "color") {
+      panel = document.getElementById("inspector-color-animation");
+      focusQuery = "#color-anim-preset, #color-anim-remove, #color-anim-apply-preset";
+      fillColorAnimationInspector(clip);
+    } else if (kind === "ramp") {
+      panel = document.getElementById("inspector-speed-ramp");
+      focusQuery = "[data-ramp-speed]:not([disabled]), [data-ramp-preset], [data-ramp-apply]";
+    } else if (kind === "overlay") {
+      panel = document.getElementById("inspector-overlays");
+      focusQuery = "#overlay-text, #overlay-start, #overlay-end, #overlay-remove";
+      fillOverlayInspector(clip);
+      syncAnnotations(resolveAt(state.projectTimeS));
+    }
+    panel?.scrollIntoView({ block: "nearest" });
+    if (!focusInspector) return;
+    window.setTimeout(() => {
+      const focus = panel?.querySelector(focusQuery);
+      if (focus && typeof focus.focus === "function") focus.focus();
+    }, 0);
+  }
+
+  function selectTimedEffectBar(
+    clip,
+    kind,
+    id = "",
+    { focusInspector = false, relayout = true } = {}
+  ) {
+    if (!clip || !isEffectBarKind(kind)) return null;
+    const selection = createTimedSelection({
+      kind,
+      clipId: clipId(clip),
+      id,
+    });
+    if (!selection || !timedEffectStillPresent(clip, selection)) return null;
+    suppressTimelineClick = true;
+    window.setTimeout(() => {
+      suppressTimelineClick = false;
+    }, 0);
+    const already =
+      state.selected &&
+      state.selected.type === "clip" &&
+      String(state.selected.id) === String(clipId(clip));
+    if (!already) selectClip(clipId(clip), { movePlayhead: false });
+    timedSelection = selection;
+    selectedEffectBar = {
+      studioId: String(clipId(clip)),
+      kind,
+      id: id || "",
+    };
+    if (kind === "mask" && id) selectedMaskId = id;
+    openTimedEffectInspector(clip, kind, { focusInspector });
+    if (relayout) layoutEffectBars();
+    else {
+      document
+        .querySelectorAll(".studio-effect-bar.is-selected")
+        .forEach((node) => node.classList.remove("is-selected"));
+    }
+    return selection;
+  }
+
+  function selectTimedOverlay(clip, id, { focusInspector = false, relayout = true } = {}) {
+    if (!clip || !id || clip.dataset.kind !== "video") return null;
+    const selection = createTimedSelection({
+      kind: "overlay",
+      clipId: clipId(clip),
+      id,
+    });
+    if (!selection || !timedEffectStillPresent(clip, selection)) return null;
+    suppressTimelineClick = true;
+    window.setTimeout(() => {
+      suppressTimelineClick = false;
+    }, 0);
+    const already =
+      state.selected &&
+      state.selected.type === "clip" &&
+      String(state.selected.id) === String(clipId(clip));
+    if (!already) selectClip(clipId(clip), { movePlayhead: false });
+    timedSelection = selection;
+    selectedEffectBar = {
+      studioId: String(clipId(clip)),
+      kind: "overlay",
+      id: String(id),
+    };
+    selectedOverlayId = String(id);
+    openTimedEffectInspector(clip, "overlay", { focusInspector });
+    if (relayout) layoutEffectBars();
+    else {
+      document
+        .querySelectorAll(".studio-effect-bar.is-selected")
+        .forEach((node) => node.classList.remove("is-selected"));
+    }
+    return selection;
+  }
+
+  function overlayStoryDuration(clip) {
+    return Math.max(0.05, sectionRepeats(clip) > 1 ? sectionCycleS(clip) : clipDuration(clip));
+  }
+
+  function overlayRangeForBar(clip, id) {
+    const dur = overlayStoryDuration(clip);
+    const overlay = readOverlays(clip).find((item) => String(item.id) === String(id));
+    if (!overlay) return { start: 0, end: dur };
+    return {
+      start: Number(overlay.start_s) || 0,
+      end: Number(overlay.end_s) || dur,
+    };
+  }
+
+  function onOverlayBarPointerDown(event, el, clip) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const id = el.dataset.maskId || "";
+    if (!id) return;
+    const already =
+      state.selected &&
+      state.selected.type === "clip" &&
+      String(state.selected.id) === String(clip.dataset.studioId);
+    selectTimedOverlay(clip, id, { focusInspector: false, relayout: !already });
+    if (!already) {
+      const fresh = document.querySelector(effectBarSelector("overlay", clipId(clip), id));
+      if (fresh) el = fresh;
+    } else {
+      el.classList.add("is-selected");
+    }
+    const edge = event.target.closest ? event.target.closest(".studio-effect-edge") : null;
+    const mode =
+      edge && edge.classList.contains("studio-effect-edge-in")
+        ? "start"
+        : edge && edge.classList.contains("studio-effect-edge-out")
+          ? "end"
+          : "move";
+    const dur = overlayStoryDuration(clip);
+    const origin = overlayRangeForBar(clip, id);
+    const startX = event.clientX;
+    const pps = timelinePxPerSecond() || 1;
+    const group = "overlay" + String(event.pointerId || Date.now());
+    overlayBarDragging = true;
+    const move = (ev) => {
+      const delta = (ev.clientX - startX) / pps;
+      let start = origin.start;
+      let end = origin.end;
+      if (mode === "move") {
+        const span = end - start;
+        start = Math.max(0, Math.min(dur - span, origin.start + delta));
+        end = start + span;
+      } else if (mode === "start") {
+        start = Math.max(0, Math.min(end - 0.05, origin.start + delta));
+      } else {
+        end = Math.max(start + 0.05, Math.min(dur, origin.end + delta));
+      }
+      const left = Number.parseFloat(clip.style.left) || 0;
+      el.style.left = `${left + start * pps}px`;
+      el.style.width = `${Math.max(12, (end - start) * pps)}px`;
+      el.dataset.draftStart = String(start);
+      el.dataset.draftEnd = String(end);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      overlayBarDragging = false;
+      const start = Number(el.dataset.draftStart);
+      const end = Number(el.dataset.draftEnd);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return;
+      if (Math.abs(start - origin.start) < 0.001 && Math.abs(end - origin.end) < 0.001) {
+        return;
+      }
+      const previous = readOverlays(clip);
+      const next = previous.map((overlay) =>
+        String(overlay.id) === String(id)
+          ? Object.assign({}, overlay, { start_s: start, end_s: end })
+          : overlay
+      );
+      writeOverlays(clip, next);
+      if (selectedOverlayClip() === clip) fillOverlayInspector(clip);
+      syncAnnotations(resolveAt(state.projectTimeS));
+      void enqueueOverlaySave(clip, {
+        historyGroup: group,
+        onFailure: (err, mutationRevision) => {
+          showRootFlash((err && err.message) || msgOverlayFailed);
+          const restored = rollbackOverlaysIfCurrent({
+            localRevision: overlayRevisionOf(overlayRevisions, clipId(clip)),
+            mutationRevision,
+            previous,
+          });
+          if (!restored) return;
+          writeOverlays(clip, restored, { bump: false });
+          if (selectedOverlayClip() === clip) fillOverlayInspector(clip);
+          syncAnnotations(resolveAt(state.projectTimeS));
+        },
+      });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  }
+
+  function onRampPointerDown(event, el, clip) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const ramp = speedRampOf(clip);
+    if (!ramp) return;
+    const edge = event.target.closest ? event.target.closest(".studio-effect-edge") : null;
+    const mode =
+      edge && edge.classList.contains("studio-effect-edge-in")
+        ? "start"
+        : edge && edge.classList.contains("studio-effect-edge-out")
+          ? "end"
+          : "move";
+    const regionId = el.dataset.maskId || "";
+    selectTimedRamp(clip, { focusInspector: false, source: "bar", regionId });
+    const fresh = document.querySelector(effectBarSelector("ramp", clipId(clip), regionId));
+    if (fresh) el = fresh;
+    else el.classList.add("is-selected");
+    const playStart = loopPlayInS(clip);
+    const playEnd = loopPlayOutS(clip);
+    const regions = rampRegions(ramp);
+    const origin = regions.find((region) => region.id === regionId) || regions[0];
+    if (!origin || !(origin.end - origin.start >= 0.05)) return;
+    const startX = event.clientX;
+    const pps = timelinePxPerSecond() || 1;
+    const clipLeft = Number.parseFloat(clip.style.left) || 0;
+    el.classList.add("is-dragging");
+    const move = (ev) => {
+      const deltaStory = (ev.clientX - startX) / pps;
+      const draft = rampAfterRegionDrag(ramp, {
+        mode,
+        deltaStory,
+        playStart,
+        playEnd,
+        regionId: regionId || null,
+      });
+      if (!draft) return;
+      const moved =
+        rampRegions(draft).find((region) => region.id === regionId) || rampRegions(draft)[0];
+      const storyLeft = rampTime(draft, moved.start) - rampTime(draft, playStart);
+      const storyRight = rampTime(draft, moved.end) - rampTime(draft, playStart);
+      el.style.left = `${clipLeft + Math.max(0, storyLeft) * pps}px`;
+      el.style.width = `${Math.max(12, (storyRight - storyLeft) * pps)}px`;
+      el.dataset.draftRamp = JSON.stringify(draft);
+      const curve = document.querySelector(".studio-ramp-curve");
+      if (curve) {
+        curve.style.left = el.style.left;
+        curve.style.width = el.style.width;
+      }
+    };
+    const up = () => {
+      el.classList.remove("is-dragging");
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      const raw = el.dataset.draftRamp;
+      delete el.dataset.draftRamp;
+      if (!raw) return;
+      let draft = null;
+      try {
+        draft = parseRamp(JSON.parse(raw));
+      } catch (_) {
+        draft = null;
+      }
+      if (!draft) return;
+      void saveSpeedRamp(clip, draft).catch(() => showFlash(msgSpeedFailed));
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  }
+
+  function onRampKeyDown(event, clip, el) {
+    if (event.ctrlKey || event.metaKey || (event.altKey && event.shiftKey)) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    const ramp = speedRampOf(clip);
+    if (!ramp) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const regionId = el?.dataset.maskId || "";
+    const mode = event.altKey ? "start" : event.shiftKey ? "end" : "move";
+    const next = rampAfterRegionDrag(ramp, {
+      mode,
+      deltaStory: (event.key === "ArrowRight" ? 1 : -1) * 0.1,
+      playStart: loopPlayInS(clip),
+      playEnd: loopPlayOutS(clip),
+      regionId: regionId || null,
+    });
+    if (!next || JSON.stringify(next) === JSON.stringify(ramp)) return;
+    if (!timedSelectionMatches(timedSelection, "ramp", clipId(clip), regionId)) {
+      selectTimedRamp(clip, { focusInspector: false, source: "keys", regionId });
+    }
+    void saveSpeedRamp(clip, next).then(() => {
+      document.querySelector(effectBarSelector("ramp", clipId(clip), regionId))?.focus();
+    });
+  }
+
   function onEffectPointerDown(event, el, clip) {
     if (event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
-    if (el.dataset.kind === "mask" && el.dataset.maskId) {
-      selectedMaskId = el.dataset.maskId;
-      const already =
-        state.selected &&
-        state.selected.type === "clip" &&
-        String(state.selected.id) === String(clip.dataset.studioId);
-      if (!already) selectClip(clip.dataset.studioId, { movePlayhead: false });
-      else {
-        try {
-          fillMaskInspector(clip);
-        } catch (_) {
-          /* The preview frame still follows the selected mask. */
-        }
-        drawPrivacyMasks();
-      }
+    const kind = el.dataset.kind;
+    const id = el.dataset.maskId || "";
+    if (!isEffectBarKind(kind)) return;
+    const already =
+      state.selected &&
+      state.selected.type === "clip" &&
+      String(state.selected.id) === String(clip.dataset.studioId);
+    // selectClip rebuilds bars; re-query the live node when the parent clip changes.
+    selectTimedEffectBar(clip, kind, id, { focusInspector: false, relayout: !already });
+    if (!already) {
+      const fresh = document.querySelector(effectBarSelector(kind, clipId(clip), id));
+      if (fresh) el = fresh;
+    } else {
+      el.classList.add("is-selected");
     }
-    selectedEffectBar = {
-      studioId: el.dataset.studioId,
-      kind: el.dataset.kind,
-      id: el.dataset.maskId || "",
-    };
-    document.querySelectorAll(".studio-effect-bar.is-selected").forEach((node) => node.classList.remove("is-selected"));
-    el.classList.add("is-selected");
     const edge = event.target.closest ? event.target.closest(".studio-effect-edge") : null;
-    const mode = edge && edge.classList.contains("studio-effect-edge-in")
-      ? "start"
-      : edge && edge.classList.contains("studio-effect-edge-out")
-        ? "end"
-        : "move";
+    const mode =
+      edge && edge.classList.contains("studio-effect-edge-in")
+        ? "start"
+        : edge && edge.classList.contains("studio-effect-edge-out")
+          ? "end"
+          : "move";
     const dur = Math.max(0.05, sourceDurationS(clip));
     const origin = sourceRangeForBar(clip, el);
     const startX = event.clientX;
@@ -1348,13 +2158,16 @@ import {
       const start = Number(el.dataset.draftStart);
       const end = Number(el.dataset.draftEnd);
       if (!Number.isFinite(start) || !Number.isFinite(end)) return;
-      saveEffectBar(clip, {
+      void saveEffectBar(clip, {
         kind: el.dataset.kind,
         op: "update",
         id: el.dataset.maskId || "",
         start_s: start,
         end_s: end,
-        speed: el.dataset.effect === "slow" ? Number(el.dataset.speed) || slowBarOf(clip)?.speed || 0.5 : undefined,
+        speed:
+          el.dataset.effect === "slow"
+            ? Number(el.dataset.speed) || slowBarOf(clip)?.speed || 0.5
+            : undefined,
       });
     };
     window.addEventListener("pointermove", move);
@@ -1379,7 +2192,8 @@ import {
       return { start: 0, end: dur };
     }
     const mask = readMasks(clip).find((item) => item.id === el.dataset.maskId);
-    if (mask && mask.start_s != null) return { start: Number(mask.start_s), end: Number(mask.end_s) };
+    if (mask && mask.start_s != null)
+      return { start: Number(mask.start_s), end: Number(mask.end_s) };
     return { start: 0, end: dur };
   }
 
@@ -1393,40 +2207,349 @@ import {
     if (!res.ok || !data || !data.ok) {
       showFlash((data && data.detail) || "Could not update the effect.");
       layoutEffectBars();
-      return;
+      return false;
     }
     clip.dataset.frame = JSON.stringify(data.frame || {});
     clip.dataset.masks = JSON.stringify(data.masks || []);
     clip.dataset.zoomBar = JSON.stringify(data.zoom_bar);
     clip.dataset.slowBar = JSON.stringify(data.slow_bar);
-    if (data.effect_lane && Object.prototype.hasOwnProperty.call(data.effect_lane, "color_animation")) {
+    if (
+      data.effect_lane &&
+      Object.prototype.hasOwnProperty.call(data.effect_lane, "color_animation")
+    ) {
       writeColorAnimation(clip, data.effect_lane.color_animation || null);
     }
     if (data.playback_speed != null) clip.dataset.playbackSpeed = String(data.playback_speed);
-    if (data.effective_duration_s != null) clip.dataset.effectiveDuration = String(data.effective_duration_s);
+    if (data.effective_duration_s != null)
+      clip.dataset.effectiveDuration = String(data.effective_duration_s);
     layoutTimeline();
     applyFramePreview(resolveAt(state.projectTimeS));
     drawPrivacyMasks();
     applyClipPlayback(previewVideo, clip);
     fillColorAnimationInspector(clip);
+    return true;
   }
 
-  function deleteSelectedEffectBar() {
-    if (!selectedEffectBar) return false;
-    const clip = clips().find((item) => String(item.dataset.studioId) === String(selectedEffectBar.studioId));
-    if (!clip) return false;
+  async function removeTimedEffectBarSelection() {
+    // timedSelection is the sole deletion authority — never fall back to
+    // selectedEffectBar after an ordinary clip switch cleared it.
+    if (!timedSelection || !isEffectBarKind(timedSelection.kind)) return false;
+    const selection = timedSelection;
+    const clip = clips().find((item) => String(item.dataset.studioId) === String(selection.clipId));
+    if (!clip || !timedEffectStillPresent(clip, selection)) {
+      clearTimedSelection();
+      if (selection.kind === "mask") selectedMaskId = null;
+      layoutEffectBars();
+      return false;
+    }
+    hideClipMenu();
     const body = {
-      kind: selectedEffectBar.kind,
+      kind: selection.kind,
       op: "delete",
-      id: selectedEffectBar.id,
+      id: selection.id,
     };
-    if (selectedEffectBar.kind === "slow") {
+    if (selection.kind === "slow") {
       const bar = slowBarOf(clip);
       body.speed = bar ? bar.speed : 0.5;
     }
-    selectedEffectBar = null;
-    saveEffectBar(clip, body);
+    // Keep selection until PATCH succeeds so Delete/Backspace can retry.
+    const result = await persistTimedSelectionRemoval(selection, async () => {
+      const ok = await saveEffectBar(clip, body);
+      if (!ok) throw new Error("effect save failed");
+    });
+    if (!result.ok) {
+      // Do not overwrite a newer timedSelection chosen while the PATCH ran.
+      if (isActiveTimedSelection(timedSelection, selection)) {
+        selectedEffectBar = {
+          studioId: selection.clipId,
+          kind: selection.kind,
+          id: selection.id,
+        };
+        if (selection.kind === "mask") selectedMaskId = selection.id;
+      }
+      layoutEffectBars();
+      return false;
+    }
+    if (isActiveTimedSelection(timedSelection, selection)) {
+      clearTimedSelection();
+      if (selection.kind === "mask" && String(selectedMaskId || "") === String(selection.id)) {
+        selectedMaskId = null;
+      }
+    }
+    layoutEffectBars();
     return true;
+  }
+
+  function deleteSelectedEffectBar() {
+    void removeTimedEffectBarSelection();
+    return true;
+  }
+
+  async function removeTimedOverlaySelection() {
+    if (!timedSelection || !isOverlayTimedKind(timedSelection.kind)) return false;
+    const selection = timedSelection;
+    const clip = clips().find((item) => String(item.dataset.studioId) === String(selection.clipId));
+    if (!clip || !timedEffectStillPresent(clip, selection)) {
+      clearTimedSelection();
+      layoutEffectBars();
+      return false;
+    }
+    hideClipMenu();
+    const previous = readOverlays(clip);
+    const next = previous.filter((overlay) => String(overlay.id) !== String(selection.id));
+    writeOverlays(clip, next);
+    const removalRevision = overlayRevisionOf(overlayRevisions, selection.clipId);
+    noteOverlayRemoval(selection.clipId, selection.id, removalRevision);
+    if (String(selectedOverlayId || "") === String(selection.id)) {
+      selectedOverlayId = next.length ? next[next.length - 1].id : null;
+    }
+    if (selectedOverlayClip() === clip) fillOverlayInspector(clip);
+    syncAnnotations(resolveAt(state.projectTimeS));
+    // Keep timedSelection until PATCH succeeds so failed saves remain retryable
+    // when this removal still owns focus. Sibling selection/edits stay intact.
+    const result = await persistTimedSelectionRemoval(selection, () =>
+      enqueueOverlaySave(clip, {
+        onFailure: (error, mutationRevision) => {
+          const recovery = recoverFailedOverlayRemoval({
+            localRevision: overlayRevisionOf(overlayRevisions, selection.clipId),
+            mutationRevision,
+            previous,
+            current: readOverlays(clip),
+            overlayId: selection.id,
+            newerRemovalRevision: newerOverlayRemovalRevision(
+              selection.clipId,
+              selection.id,
+              mutationRevision
+            ),
+          });
+          if (recovery.mode === "full" && recovery.overlays) {
+            writeOverlays(clip, recovery.overlays, { bump: false });
+            clearOverlayRemovalNote(selection.clipId, selection.id);
+          } else if (recovery.mode === "partial" && recovery.overlays) {
+            // Re-insert only A; keep B's newer edits and queue a save of both.
+            writeOverlays(clip, recovery.overlays);
+            clearOverlayRemovalNote(selection.clipId, selection.id);
+            void enqueueOverlaySave(clip);
+          } else if (recovery.mode === "superseded") {
+            clearOverlayRemovalNote(selection.clipId, selection.id);
+          }
+          // Only reclaim selection/inspector when this removal is still focused.
+          if (isActiveTimedSelection(timedSelection, selection)) {
+            selectedOverlayId = selection.id;
+            selectedEffectBar = {
+              studioId: selection.clipId,
+              kind: "overlay",
+              id: selection.id,
+            };
+          }
+          if (selectedOverlayClip() === clip) fillOverlayInspector(clip);
+          syncAnnotations(resolveAt(state.projectTimeS));
+          throw error;
+        },
+      })
+    );
+    if (!result.ok) {
+      if (isActiveTimedSelection(timedSelection, selection)) {
+        selectedEffectBar = {
+          studioId: selection.clipId,
+          kind: "overlay",
+          id: selection.id,
+        };
+        selectedOverlayId = selection.id;
+      }
+      showRootFlash((result.error && result.error.message) || msgOverlayFailed);
+      layoutEffectBars();
+      return false;
+    }
+    clearOverlayRemovalNote(selection.clipId, selection.id);
+    if (isActiveTimedSelection(timedSelection, selection)) {
+      clearTimedSelection();
+    }
+    layoutEffectBars();
+    return true;
+  }
+
+  function absoluteSourceAtPlayhead(clip) {
+    const local = Math.max(0, state.projectTimeS - clipStartTime(clip));
+    return sourceInS(clip) + storyToSource(clip, local);
+  }
+
+  function seekPlayheadIntoRamp(clip) {
+    const ramp = speedRampOf(clip);
+    if (!ramp || !clip) return;
+    const regions = rampRegions(ramp);
+    const wanted =
+      timedSelection &&
+      timedSelection.kind === "ramp" &&
+      String(timedSelection.clipId) === String(clipId(clip))
+        ? timedSelection.id
+        : "";
+    const region = regions.find((item) => item.id === wanted) || regions[0];
+    if (!region) return;
+    const start = region.start;
+    const end = region.end;
+    if (!(end - start >= 0.05)) return;
+    const absolute = absoluteSourceAtPlayhead(clip);
+    if (absolute >= start - 0.001 && absolute <= end + 0.001) {
+      applyClipPlayback(previewVideo, clip);
+      return;
+    }
+    // Land on the strongest non-1× point so Play immediately shows the ramp.
+    let target = (start + end) / 2;
+    let best = -1;
+    (region.points || []).forEach((point) => {
+      const score = Math.abs(Math.log2(Math.max(Number(point.speed) || 1, 1e-6)));
+      if (score > best) {
+        best = score;
+        target = point.source_s;
+      }
+    });
+    const offset = Math.max(0, target - sourceInS(clip));
+    setProjectTime(clipStartTime(clip) + sourceToStory(clip, offset));
+    applyClipPlayback(previewVideo, clip);
+  }
+
+  function selectTimedRamp(clip, { focusInspector = false, source = "bar", regionId = "" } = {}) {
+    if (!clip || !speedRampOf(clip)) return;
+    suppressTimelineClick = true;
+    window.setTimeout(() => {
+      suppressTimelineClick = false;
+    }, 0);
+    selectedEffectBar = null;
+    selectClip(clipId(clip), { movePlayhead: false });
+    timedSelection = createTimedSelection({
+      kind: "ramp",
+      clipId: clipId(clip),
+      id: regionId || "",
+    });
+    rampEditor?.selectRegion?.(regionId || "");
+    openTimedEffectInspector(clip, "ramp", { focusInspector });
+    layoutEffectBars();
+    if (source === "bar" || source === "curve") seekPlayheadIntoRamp(clip);
+  }
+
+  async function removeTimedRampSelection(scope = "region") {
+    if (!timedSelection || timedSelection.kind !== "ramp") return false;
+    const selection = timedSelection;
+    const clip = clips().find((item) => String(item.dataset.studioId) === String(selection.clipId));
+    if (!clip || !speedRampOf(clip)) {
+      clearTimedSelection();
+      layoutEffectBars();
+      return false;
+    }
+    const ramp = speedRampOf(clip);
+    const regionId = selection.id || "";
+    let next = null;
+    if (scope !== "all" && ramp && ramp.v === 2) {
+      next = removeRampRegion(ramp, regionId);
+      if (next === undefined) {
+        showFlash(msgSpeedFailed);
+        layoutEffectBars();
+        return false;
+      }
+    }
+    hideClipMenu();
+    // Keep timedSelection until PATCH succeeds so failed saves remain retryable.
+    const result = await persistTimedSelectionRemoval(selection, () => saveSpeedRamp(clip, next));
+    if (!result.ok) {
+      // Leave a newer selection alone; only flash when this removal still owns focus.
+      showFlash(msgSpeedFailed);
+      layoutEffectBars();
+      return false;
+    }
+    if (isActiveTimedSelection(timedSelection, selection)) {
+      clearTimedSelection();
+    }
+    layoutEffectBars();
+    return true;
+  }
+
+  function showTimedEffectMenu(event, clip, kind, id = "", returnTarget) {
+    if (kind === "ramp")
+      selectTimedRamp(clip, { focusInspector: false, source: "menu", regionId: id });
+    else if (kind === "overlay")
+      selectTimedOverlay(clip, id, { focusInspector: false, relayout: true });
+    else selectTimedEffectBar(clip, kind, id, { focusInspector: false, relayout: true });
+    const removeItem = document.getElementById("studio-clip-menu-remove");
+    const mergeItem = document.getElementById("studio-clip-menu-merge");
+    const uncutItem = document.getElementById("studio-clip-menu-uncut");
+    const reuseItem = document.getElementById("studio-clip-menu-reuse");
+    const editItem = document.getElementById("studio-clip-menu-edit");
+    const rampRemoveItem = document.getElementById("studio-clip-menu-remove-ramp");
+    const effectRemoveItem = document.getElementById("studio-clip-menu-remove-effect");
+    if (removeItem) removeItem.hidden = true;
+    if (reuseItem) reuseItem.hidden = true;
+    if (mergeItem) mergeItem.hidden = true;
+    if (uncutItem) uncutItem.hidden = true;
+    if (editItem) {
+      editItem.hidden = false;
+      editItem.dataset.studioId = clipId(clip);
+      editItem.dataset.timedKind = kind;
+      editItem.dataset.timedId = id || "";
+    }
+    if (rampRemoveItem) {
+      rampRemoveItem.hidden = kind !== "ramp";
+      rampRemoveItem.dataset.studioId = clipId(clip);
+    }
+    if (effectRemoveItem) {
+      effectRemoveItem.hidden =
+        kind === "ramp" || !(isEffectBarKind(kind) || isOverlayTimedKind(kind));
+      effectRemoveItem.dataset.studioId = clipId(clip);
+      effectRemoveItem.dataset.timedKind = kind;
+      effectRemoveItem.dataset.timedId = id || "";
+    }
+    setClipMenuReason("");
+    showClipMenu(event.clientX, event.clientY, returnTarget || clip);
+  }
+
+  function dispatchDeleteShortcut(event) {
+    if (event.ctrlKey || event.altKey || event.metaKey) return false;
+    if (
+      shouldIgnoreDeleteShortcut(document.activeElement, {
+        dialogOpen: Boolean(document.querySelector("dialog[open]")),
+        reuseDraft: Boolean(reuseDraft),
+      })
+    ) {
+      return false;
+    }
+    const action = resolveDeleteAction({
+      key: event.key,
+      timedSelection,
+      privacyMaskActive: privacyMaskDeleteActive(),
+      storyClipFocused: storyClipDeleteContext(document.activeElement),
+      hasSelectedStoryClip: Boolean(selectedStoryClip()),
+    });
+    if (!action) return false;
+    event.preventDefault();
+    if (action === "ramp") {
+      void removeTimedRampSelection();
+      return true;
+    }
+    if (action === "overlay") {
+      void removeTimedOverlaySelection();
+      return true;
+    }
+    if (action === "music") {
+      void removeTimedMusicSelection();
+      return true;
+    }
+    if (action === "audio-guard") {
+      // Clip-audio selection must never remove the story clip or media file.
+      return true;
+    }
+    if (action === "effect-bar") {
+      void removeTimedEffectBarSelection();
+      return true;
+    }
+    if (action === "mask") {
+      removeSelectedMask();
+      return true;
+    }
+    if (action === "story-clip") {
+      removeSelectedStoryClip();
+      return true;
+    }
+    return false;
   }
 
   function layoutTimeline() {
@@ -1435,15 +2558,10 @@ import {
     const pps = timelinePxPerSecond();
     const view = timelineViewportPx();
     const width =
-      state.timelineMode === "fit" || total <= 0
-        ? Math.max(view, 1)
-        : Math.max(view, total * pps);
+      state.timelineMode === "fit" || total <= 0 ? Math.max(view, 1) : Math.max(view, total * pps);
     timelineCanvasEl.style.width = `${width}px`;
     if (timelineScrollEl) {
-      timelineScrollEl.classList.toggle(
-        "is-fit",
-        state.timelineMode === "fit" || total <= 0
-      );
+      timelineScrollEl.classList.toggle("is-fit", state.timelineMode === "fit" || total <= 0);
     }
     let x = 0;
     const list = clips();
@@ -1461,18 +2579,19 @@ import {
       const afterId = el.dataset.transitionAfter;
       const prev = clips().find((c) => String(c.dataset.studioId) === String(afterId));
       if (!prev) return;
-      const boundary = (Number.parseFloat(prev.style.left) || 0) + (Number.parseFloat(prev.style.width) || 0);
+      const boundary =
+        (Number.parseFloat(prev.style.left) || 0) + (Number.parseFloat(prev.style.width) || 0);
       const type = el.dataset.appliedType || el.dataset.transitionType || "cut";
       const dur = Number(el.dataset.appliedDuration) || 0;
       const regionW =
-        type === "cut" || dur <= 0
-          ? Math.max(14, TIMELINE_HIT_MIN_PX)
-          : Math.max(24, dur * pps);
+        type === "cut" || dur <= 0 ? Math.max(14, TIMELINE_HIT_MIN_PX) : Math.max(24, dur * pps);
       el.style.width = `${regionW}px`;
       el.style.left = `${Math.max(0, boundary - regionW / 2)}px`;
       el.classList.toggle("is-cut", type === "cut" || dur <= 0);
       el.classList.toggle("is-fade", type === "fade_black");
       el.classList.toggle("is-crossfade", type === "crossfade");
+      el.classList.toggle("is-blur", type === "blur_dissolve");
+      el.classList.toggle("is-wipe", String(type).startsWith("soft_wipe_"));
       el.style.display = dragCard ? "none" : "";
       const span = el.querySelector("[data-transition-span]");
       if (span) {
@@ -1484,8 +2603,10 @@ import {
     updatePlayheadChrome();
     updateZoomControls();
     layoutMusicSpans();
+    layoutSfxSpans();
     layoutEffectBars();
     layoutClipAudio();
+    photoStillExport.sync();
   }
 
   function centerPlayheadInView() {
@@ -1559,8 +2680,7 @@ import {
     if (win1) win1.disabled = empty;
     if (inBtn) {
       const atMaxZoom =
-        state.timelineMode === "zoom" &&
-        state.zoomIndex >= TIMELINE_ZOOM_PX_S.length - 1;
+        state.timelineMode === "zoom" && state.zoomIndex >= TIMELINE_ZOOM_PX_S.length - 1;
       inBtn.disabled = empty || atMaxZoom || (state.timelineMode === "fit" && denser < 0);
     }
   }
@@ -1614,7 +2734,7 @@ import {
       const c = list[i];
       if (c === clip) return cursor;
       cursor += clipDuration(c);
-      if (i < list.length - 1 && (c.dataset.appliedType || "cut") === "crossfade") {
+      if (i < list.length - 1 && isOverlapType(c.dataset.appliedType || "cut")) {
         cursor -= Number(c.dataset.appliedDuration) || 0;
       }
     }
@@ -1633,7 +2753,7 @@ import {
     list.forEach((clip, index) => {
       starts.push(cursor);
       cursor += clipDuration(clip);
-      if (index < list.length - 1 && (clip.dataset.appliedType || "cut") === "crossfade") {
+      if (index < list.length - 1 && isOverlapType(clip.dataset.appliedType || "cut")) {
         cursor -= Number(clip.dataset.appliedDuration) || 0;
       }
     });
@@ -1671,7 +2791,8 @@ import {
     if (outgoingType === "fade_black" && outgoingD > 0) {
       const half = outgoingD / 2;
       const fadeStart = dur - half;
-      if (localS >= fadeStart) fadeBlackOpacity = half <= 0 ? 0 : Math.min(1, (localS - fadeStart) / half);
+      if (localS >= fadeStart)
+        fadeBlackOpacity = half <= 0 ? 0 : Math.min(1, (localS - fadeStart) / half);
     }
     if (incoming && (incoming.dataset.appliedType || "cut") === "fade_black") {
       const half = (Number(incoming.dataset.appliedDuration) || 0) / 2;
@@ -1679,7 +2800,7 @@ import {
         fadeBlackOpacity = Math.max(fadeBlackOpacity, 1 - localS / half);
       }
     }
-    if (incoming && (incoming.dataset.appliedType || "cut") === "crossfade") {
+    if (incoming && isOverlapType(incoming.dataset.appliedType || "cut")) {
       const d = Number(incoming.dataset.appliedDuration) || 0;
       const intoIncoming = t - start;
       if (d > 0 && intoIncoming <= d) {
@@ -1698,7 +2819,7 @@ import {
         };
       }
     }
-    if (outgoingType === "crossfade" && outgoingD > 0 && primary < list.length - 1) {
+    if (isOverlapType(outgoingType) && outgoingD > 0 && primary < list.length - 1) {
       const nextStart = starts[primary + 1];
       if (t >= nextStart) {
         const next = list[primary + 1];
@@ -1772,10 +2893,12 @@ import {
     if (lutWebglCanHandle(clip)) return "";
     const clipId = String(clip.dataset.studioId);
     const selected = state.selected;
-    const selectedMatch = !!(selected && selected.type === "clip" &&
-      String(selected.id) === clipId);
-    const activeMatch = state.activeStudioId != null &&
-      String(state.activeStudioId) === clipId;
+    const selectedMatch = !!(
+      selected &&
+      selected.type === "clip" &&
+      String(selected.id) === clipId
+    );
+    const activeMatch = state.activeStudioId != null && String(state.activeStudioId) === clipId;
     if (!selectedMatch && !activeMatch) return "";
     return clip.dataset.lutProxyUrl || "";
   }
@@ -1784,14 +2907,55 @@ import {
   let lutRendererB = null;
 
   function lookHasLut(look) {
-    return !!look && !!(
-      (look.conversion_lut && look.conversion_confirmed) || look.creative_lut
-    );
+    return !!look && !!((look.conversion_lut && look.conversion_confirmed) || look.creative_lut);
+  }
+
+  const managedGradePreviewCache = createManagedGradePreviewCache({ fetchGrade });
+
+  function managedGradeForClip(clip) {
+    if (!clip) return null;
+    const cached = managedGradePreviewCache.readManagedGrade(clip);
+    if (cached) return cached;
+    if (!managedColorEditor) return null;
+    const grade = managedColorEditor.currentGrade?.();
+    const gradeId = managedColorEditor.currentStudioId?.();
+    if (!grade || String(gradeId) !== String(clip.dataset.studioId)) return null;
+    return grade;
+  }
+
+  async function ensureManagedGradeCached(clip) {
+    return managedGradePreviewCache.ensureCached(clip);
+  }
+
+  function cacheManagedGradeOnClip(clip, grade) {
+    managedGradePreviewCache.writeManagedGrade(clip, grade);
+  }
+
+  function managedLutPrecisionHint() {
+    const fromRenderer =
+      lutRendererA?.lutPrecision ||
+      lutRendererB?.lutPrecision ||
+      window.OrgaLutPreview?.probePrecision?.()?.precision;
+    return fromRenderer || "rgba8";
+  }
+
+  function managedGpuProbeFor(clip) {
+    const grade = managedGradeForClip(clip);
+    if (!grade || grade.evaluator !== "managed-sdr-v1") return null;
+    return probeManagedGpuCapabilities(grade, {
+      lutPrecision: managedLutPrecisionHint(),
+    });
   }
 
   function lutWebglCanHandle(clip) {
     if (!clip || clip.dataset.kind !== "video") return false;
     if (!window.OrgaLutPreview || !window.OrgaLutPreview.supported) return false;
+    const managedProbe = managedGpuProbeFor(clip);
+    if (managedProbe) {
+      // Spatial / unsupported managed ops stay on the CPU still path.
+      // Approx bake is allowed for live preview; export stays on CPU/FFmpeg.
+      return managedProbe.supported && isManagedWebglBakeMode(managedProbe.mode);
+    }
     return evaluateLutWebglHandling({
       kind: clip.dataset.kind,
       webglSupported: true,
@@ -1802,13 +2966,36 @@ import {
     });
   }
 
+  function managedWebglLook(clip) {
+    const grade = managedGradeForClip(clip);
+    if (!grade) return null;
+    const probe = probeManagedGpuCapabilities(grade, {
+      lutPrecision: managedLutPrecisionHint(),
+    });
+    if (!probe.supported || !isManagedWebglBakeMode(probe.mode)) {
+      return null;
+    }
+    const studioId = clip?.dataset?.studioId;
+    if (!studioId) return null;
+    return {
+      conversion_lut: "",
+      conversion_confirmed: false,
+      creative_lut: managedBakeUrl(studioId, grade.revision),
+      creative_strength: 100,
+    };
+  }
+
+  function previewLookFor(clip) {
+    return managedWebglLook(clip) || readColorLook(clip);
+  }
+
   function lutRendererFor(media) {
     if (media === previewVideo) {
       if (!lutRendererA) {
         lutRendererA = window.OrgaLutPreview?.createRenderer?.() || null;
         if (lutRendererA) {
           lutRendererA.onReady = () => {
-            clearLutPreviewStill();
+            clearVideoLutPreviewStill();
             schedulePreviewBlit();
           };
         }
@@ -1820,7 +3007,7 @@ import {
         lutRendererB = window.OrgaLutPreview?.createRenderer?.() || null;
         if (lutRendererB) {
           lutRendererB.onReady = () => {
-            clearLutPreviewStill();
+            clearVideoLutPreviewStill();
             schedulePreviewBlit();
           };
         }
@@ -1832,34 +3019,63 @@ import {
 
   function lutWebglReadyFor(clip) {
     if (!lutWebglCanHandle(clip)) return false;
-    const media = clipForPreviewMedia(previewVideo) === clip
-      ? previewVideo
-      : (clipForPreviewMedia(previewVideoB) === clip ? previewVideoB : null);
+    const media =
+      clipForPreviewMedia(previewVideo) === clip
+        ? previewVideo
+        : clipForPreviewMedia(previewVideoB) === clip
+          ? previewVideoB
+          : null;
     if (!media) return false;
     const renderer = lutRendererFor(media);
-    return !!renderer && renderer.isReady(readColorLook(clip));
+    return !!renderer && renderer.isReady(previewLookFor(clip));
+  }
+
+  const FULLSCREEN_PREVIEW_MAX_EDGE = 1280;
+
+  function previewIsFullscreen() {
+    return !!(previewFrame && document.fullscreenElement === previewFrame);
   }
 
   function previewLutFrameFor(media, frameW, frameH) {
     const clip = clipForPreviewMedia(media);
+    if (clip && !managedGradeForClip(clip) && clip.dataset.kind === "video") {
+      void ensureManagedGradeCached(clip).then((grade) => {
+        if (grade) schedulePreviewBlit();
+      });
+    }
     if (!lutWebglCanHandle(clip)) return null;
     const renderer = lutRendererFor(media);
     if (!renderer) return null;
-    const look = readColorLook(clip);
+    const look = previewLookFor(clip);
     const hit = resolveAt(state.projectTimeS);
-    const localS = hit && hit.overlapClip === clip
-      ? hit.overlapLocalS
-      : (hit && hit.clip === clip ? hit.localS : 0);
-    const adjust = compareBeforeAfter ? neutralImageAdjust() : readImageAdjustAt(clip, localS);
-    const ramp = compareBeforeAfter
-      ? 1
-      : saturationRampMultiplier(readSaturationRamp(clip), localS);
+    const localS =
+      hit && hit.overlapClip === clip
+        ? hit.overlapLocalS
+        : hit && hit.clip === clip
+          ? hit.localS
+          : 0;
+    const adjust = readImageAdjustAt(clip, localS);
+    const ramp = saturationRampMultiplier(readSaturationRamp(clip), localS);
+    const fullscreen = previewIsFullscreen();
+    let width = frameW;
+    let height = frameH;
+    let dpr = window.devicePixelRatio || 1;
+    if (fullscreen) {
+      dpr = 1;
+      const longEdge = Math.max(Number(width) || 0, Number(height) || 0);
+      if (longEdge > FULLSCREEN_PREVIEW_MAX_EDGE) {
+        const scale = FULLSCREEN_PREVIEW_MAX_EDGE / longEdge;
+        width = Math.max(2, Math.round(width * scale));
+        height = Math.max(2, Math.round(height * scale));
+      }
+    }
     return renderer.render(media, {
       grade: gradeFactors(adjust, ramp),
       look,
-      frameW,
-      frameH,
-      dpr: window.devicePixelRatio || 1,
+      frameW: width,
+      frameH: height,
+      dpr,
+      maxEdge: fullscreen ? FULLSCREEN_PREVIEW_MAX_EDGE : 4096,
     });
   }
 
@@ -1867,7 +3083,7 @@ import {
     const clip = clipForPreviewMedia(media);
     if (!lutWebglCanHandle(clip)) return null;
     const renderer = lutRendererFor(media);
-    if (!renderer || !renderer.isReady(readColorLook(clip))) return null;
+    if (!renderer || !renderer.isReady(previewLookFor(clip))) return null;
     return renderer.canvas;
   }
 
@@ -1876,16 +3092,40 @@ import {
     return !!src && loadedVideoSrc === src;
   }
 
+  /** Live WebGL LUT per frame is too heavy for fullscreen; proxy path stays allowed. */
+  function liveLutBlocksFullscreen(clip) {
+    if (!clip || (clip.dataset && clip.dataset.kind) !== "video") return false;
+    if (lutProxyActiveFor(clip)) return false;
+    // Any live LUT path (WebGL or would-be WebGL) blocks fullscreen.
+    if (lutWebglCanHandle(clip)) return true;
+    return (
+      lookHasLut(readColorLook(clip)) &&
+      !!(window.OrgaLutPreview && window.OrgaLutPreview.supported)
+    );
+  }
+
+  function syncFullscreenControl() {
+    const btn = root.querySelector('[data-transport="fullscreen"]');
+    if (!btn) return;
+    const hit = resolveAt(state.projectTimeS);
+    const clip = hit && hit.clip ? hit.clip : null;
+    const hasItems = clips().some((c) => clipDuration(c) > 0);
+    const blocked = hasItems && liveLutBlocksFullscreen(clip);
+    btn.disabled = !hasItems || blocked;
+    const tip = blocked ? msgFullscreenLutBlocked : msgFullscreen;
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+    if (blocked && previewIsFullscreen()) {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
   function clipMediaTarget(clip, mapped, inS) {
-    return lutProxyActiveFor(clip)
-      ? Math.max(0, mapped)
-      : Math.max(inS, inS + mapped);
+    return proxyRelativeMediaTime(lutProxyActiveFor(clip), inS, mapped);
   }
 
   function clipOffsetFromMediaTime(clip, mediaTime, inS) {
-    return lutProxyActiveFor(clip)
-      ? Math.max(0, mediaTime)
-      : Math.max(0, mediaTime - inS);
+    return lutProxyActiveFor(clip) ? Math.max(0, mediaTime) : Math.max(0, mediaTime - inS);
   }
 
   function videoSrcFor(clip) {
@@ -1898,12 +3138,7 @@ import {
   }
 
   function imageSrcFor(clip) {
-    return (
-      clip.dataset.previewUrl ||
-      clip.dataset.streamUrl ||
-      clip.dataset.thumb ||
-      ""
-    );
+    return clip.dataset.previewUrl || clip.dataset.streamUrl || clip.dataset.thumb || "";
   }
 
   function clearVideoElement() {
@@ -2004,9 +3239,19 @@ import {
         /* ignore */
       }
     }
+    clearCrossfadePreload();
     pauseMusicAudio();
     if (clipAudio) clipAudio.pause();
+    if (typeof collageEditor !== "undefined" && collageEditor) {
+      collageEditor.pausePlayback?.();
+    }
+    // The video paint clock can pass the last transition update before pause.
+    // Freeze photo composites at the stopped Story time, including overlap exit.
+    if ((previewImage && !previewImage.hidden) || (previewImageB && !previewImageB.hidden)) {
+      applyTransitionPreview(resolveAt(state.projectTimeS));
+    }
     setToggleLabel();
+    if (retryFailedPhotoStills()) applyPreviewGrades(resolveAt(state.projectTimeS));
   }
 
   function updatePlayheadChrome() {
@@ -2100,7 +3345,7 @@ import {
       blacks: clampImageSlider(adjust.blacks),
     });
     clip.dataset.imagePreviewDirty = persisted ? "0" : "1";
-    clearLutPreviewStill();
+    clearLutPreviewStill(clip);
     if (persisted && clip.dataset.kind === "video") scheduleLutProxyPrepare(clip);
   }
 
@@ -2118,16 +3363,29 @@ import {
 
   const HSL_RANGE_IDS = ["red", "orange", "yellow", "green", "aqua", "blue", "purple", "magenta"];
   const HSL_FIELDS = [
-    ["hue", "inspector-hsl-hue", "inspector-hsl-hue-value"],
-    ["saturation", "inspector-hsl-saturation", "inspector-hsl-saturation-value"],
-    ["luminance", "inspector-hsl-luminance", "inspector-hsl-luminance-value"],
+    ["hue", "inspector-hsl-hue", "inspector-hsl-hue-number"],
+    ["saturation", "inspector-hsl-saturation", "inspector-hsl-saturation-number"],
+    ["luminance", "inspector-hsl-luminance", "inspector-hsl-luminance-number"],
   ];
   let selectedHslRange = "red";
+  const hslSliderPairs = {};
 
   function clampHslSlider(value) {
+    // Keep this self-contained: tests/js/hsl_preview.cjs extracts this block
+    // without ES module imports.
     const number = Number(value);
     if (!Number.isFinite(number)) return 0;
     return Math.max(-100, Math.min(100, Math.round(number)));
+  }
+
+  function applyHslControlsToClip({ commit = false } = {}) {
+    const clip = selectedAdjustableClip();
+    if (!clip) return;
+    writeHsl(clip, hslRangeFromControls(clip));
+    applyPreviewGrades(resolveAt(state.projectTimeS));
+    updateColorGradeSummary(clip);
+    setSaveState(false);
+    if (commit) queueHslSave(clip);
   }
 
   function neutralHslRange() {
@@ -2176,7 +3434,7 @@ import {
     if (!clip) return;
     clip.dataset.hsl = JSON.stringify(hsl || neutralHslAdjust());
     clip.dataset.hslPreviewDirty = persisted ? "0" : "1";
-    clearLutPreviewStill();
+    clearLutPreviewStill(clip);
     if (!hslIsNeutral(hsl)) setLutPreviewChip(msgLutChipUpdating);
     if (persisted && clip.dataset.kind === "video") scheduleLutProxyPrepare(clip);
   }
@@ -2206,7 +3464,10 @@ import {
     const y = clampWheelCoordinate(point && point.y);
     const radius = Math.hypot(x, y);
     if (radius > 1) {
-      return { x: Math.round((x / radius) * 10000) / 10000, y: Math.round((y / radius) * 10000) / 10000 };
+      return {
+        x: Math.round((x / radius) * 10000) / 10000,
+        y: Math.round((y / radius) * 10000) / 10000,
+      };
     }
     return { x, y };
   }
@@ -2256,7 +3517,7 @@ import {
     if (!clip) return;
     clip.dataset.colorWheels = JSON.stringify(colorWheels || neutralColorWheels());
     clip.dataset.colorWheelsPreviewDirty = persisted ? "0" : "1";
-    clearLutPreviewStill();
+    clearLutPreviewStill(clip);
     if (!colorWheelsIsNeutral(colorWheels)) setLutPreviewChip(msgLutChipUpdating);
     if (persisted && clip.dataset.kind === "video") scheduleLutProxyPrepare(clip);
   }
@@ -2305,9 +3566,7 @@ import {
     brightness -= ((adjust.highlights || 0) / 100) * 0.05;
     brightness = Math.max(0.5, Math.min(2.2, brightness));
     const ramp = Number.isFinite(rampMultiplier) ? rampMultiplier : 1;
-    const warmthGains = adjust.warmth
-      ? blackbodyGains(kelvinForWarmth(adjust.warmth))
-      : [1, 1, 1];
+    const warmthGains = adjust.warmth ? blackbodyGains(kelvinForWarmth(adjust.warmth)) : [1, 1, 1];
     return { saturation, contrast, brightness, ramp, warmthGains };
   }
 
@@ -2385,7 +3644,7 @@ import {
       end_saturation: clampRampPercent(ramp.end_saturation),
     });
     clip.dataset.rampPreviewDirty = persisted ? "0" : "1";
-    clearLutPreviewStill();
+    clearLutPreviewStill(clip);
   }
 
   function saturationRampMultiplier(ramp, localS) {
@@ -2410,12 +3669,8 @@ import {
       el.style.filter = "";
       return;
     }
-    const adjust = compareBeforeAfter
-      ? neutralImageAdjust()
-      : readImageAdjustAt(clip, localS);
-    const mult = compareBeforeAfter
-      ? 1
-      : saturationRampMultiplier(readSaturationRamp(clip), localS);
+    const adjust = readImageAdjustAt(clip, localS);
+    const mult = saturationRampMultiplier(readSaturationRamp(clip), localS);
     if (imageAdjustIsNeutral(adjust) && mult >= 0.9995) {
       el.style.filter = "";
       return;
@@ -2440,14 +3695,15 @@ import {
       primary && !overlap && (forwardLoopActive(primary) || sectionRepeats(primary) > 1)
         ? sectionPoint(primary, localS)
         : null;
-    const primaryLocal =
-      loopPoint && Number.isFinite(loopPoint.offset) ? loopPoint.offset : localS;
+    const primaryLocal = loopPoint && Number.isFinite(loopPoint.offset) ? loopPoint.offset : localS;
     const loopBlend = Boolean(loopPoint && loopPoint.blending && loopOverlapS(primary) > 0);
     // The incoming loop copy is the same clip. Grading only the story neighbor
     // left that layer on the original color while the outgoing layer stayed graded.
     const incomingClip = loopBlend ? primary : overlap;
     const incomingLocal = loopBlend
-      ? (Number.isFinite(loopPoint.incomingOffset) ? loopPoint.incomingOffset : 0)
+      ? Number.isFinite(loopPoint.incomingOffset)
+        ? loopPoint.incomingOffset
+        : 0
       : overlapLocal;
     gradePreviewElement(
       previewVideo,
@@ -2477,7 +3733,15 @@ import {
       "studio-preview-grade-matrix-b",
       incomingLocal
     );
+    alignLutStillOwners(primary, incomingClip);
     scheduleLutPreviewStill(primary, primaryLocal);
+    // Prepare the next photo in the otherwise unused owner. It is a single
+    // static request, not clock-tick rendering, and can move to primary intact.
+    const nextPhoto =
+      !incomingClip && primary && isOverlapType(primary.dataset.appliedType)
+        ? clips().filter((clip) => clipDuration(clip) > 0)[hit.index + 1]
+        : null;
+    schedulePhotoOverlapStill(incomingClip || nextPhoto, incomingLocal);
     schedulePreviewBlit();
   }
 
@@ -2485,20 +3749,27 @@ import {
   const previewLutChip = document.getElementById("studio-preview-lut-chip");
   const msgLutChipUpdating = root.dataset.lutChipUpdating || "Updating picture…";
   const msgLutChipStill = root.dataset.lutChipStill || "Still frame with color file";
-  const msgLutChipProxyPreparing = root.dataset.lutChipProxyPreparing || "LUT video is being prepared...";
+  const msgLutChipProxyPreparing =
+    root.dataset.lutChipProxyPreparing || "LUT video is being prepared...";
   const msgLutChipPlaying = root.dataset.lutChipPlaying || "Playing without color file";
+  const msgLutChipLoopPlaying =
+    root.dataset.lutChipLoopPlaying || "Playing looped; color file preview appears on pause";
   const msgLutChipMissing = root.dataset.lutChipMissing || "Color file missing";
-  const msgLutChipFailed = root.dataset.lutChipFailed || "Color preview unavailable; try pausing or seeking again";
-  const msgLutChipComposite = root.dataset.lutChipComposite || "Color still; transition colors approximate";
-  const msgHslChipPlaying = root.dataset.hslChipPlaying || "Playing without HSL preview; pause or seek to see it";
-  const msgColorWheelsChipPlaying = root.dataset.colorWheelsChipPlaying || "Playing without color grading preview; pause or seek to see it";
+  const msgLutChipFailed =
+    root.dataset.lutChipFailed || "Color preview unavailable; try pausing or seeking again";
+  const msgLutChipComposite =
+    root.dataset.lutChipComposite || "Color still; transition colors approximate";
+  const msgHslChipPlaying =
+    root.dataset.hslChipPlaying || "Playing without HSL preview; pause or seek to see it";
+  const msgHslChipLoopPlaying =
+    root.dataset.hslChipLoopPlaying || "Playing looped; HSL preview appears on pause";
+  const msgColorWheelsChipPlaying =
+    root.dataset.colorWheelsChipPlaying ||
+    "Playing without color grading preview; pause or seek to see it";
+  const msgColorWheelsChipLoopPlaying =
+    root.dataset.colorWheelsChipLoopPlaying ||
+    "Playing looped; color grading preview appears on pause";
   const msgWheelNeutral = root.dataset.wheelNeutral || "Neutral";
-  let lutStillAbort = null;
-  let lutStillTimer = 0;
-  let lutStillToken = 0;
-  let lutStillObjectUrl = "";
-  let lutStillKey = "";
-
   function colorLookNeedsStill(look, clip) {
     if (!look) return false;
     // Keep 0% on the same output color path as 50/100%, even though the LUT
@@ -2509,11 +3780,18 @@ import {
     return false;
   }
 
+  function managedStillActiveFor(clip) {
+    return managedGradeNeedsCpuPreviewStill(managedGradeForClip(clip), clip?.dataset?.kind, {
+      lutPrecision: managedLutPrecisionHint(),
+    });
+  }
+
   function lutStillSourceOffset(clip, localS) {
     if (!clip || clip.dataset.kind !== "video") return 0;
     const offset = Math.max(0, Number(localS) || 0);
     const speed = playbackSpeed(clip);
-    if (slowBarOf(clip) && speed >= 0.999) return storyToSource(clip, offset);
+    if (speedRampOf(clip) || (slowBarOf(clip) && speed >= 0.999))
+      return storyToSource(clip, offset);
     return offset * speed;
   }
 
@@ -2528,163 +3806,336 @@ import {
     previewLutChip.hidden = false;
   }
 
-  function clearLutPreviewStill() {
-    lutStillKey = "";
-    if (lutStillTimer) {
-      window.clearTimeout(lutStillTimer);
-      lutStillTimer = 0;
-    }
-    if (lutStillAbort) {
-      try {
-        lutStillAbort.abort();
-      } catch (_) {
-        /* ignore */
+  function lutStillSourceIdentity(clip) {
+    return JSON.stringify([
+      clip.dataset.studioId,
+      clip.dataset.mediaId,
+      clip.dataset.streamUrl,
+      clip.dataset.previewUrl,
+      clip.dataset.thumb,
+      clip.dataset.sourceIn,
+      clip.dataset.sourceOut,
+    ]);
+  }
+
+  // Both layers use the same preview-frame path. Only photo owners survive
+  // playback: their source offset is always zero, so clock ticks reuse one still.
+  function createLutStillOwner(previewLutStill, showStatus) {
+    let owner = null;
+    let ownerSource = "";
+    let failed = false;
+    let status = "";
+    const setChip = (text) => {
+      status = text;
+      if (showStatus) setLutPreviewChip(text);
+    };
+    let lutStillAbort = null;
+    let lutStillTimer = 0;
+    let lutStillToken = 0;
+    let lutStillObjectUrl = "";
+    let lutStillKey = "";
+
+    function clearLutPreviewStill() {
+      const hadFrame = Boolean(lutStillKey || lutStillTimer || lutStillAbort || lutStillObjectUrl);
+      owner = null;
+      failed = false;
+      lutStillKey = "";
+      if (lutStillTimer) {
+        window.clearTimeout(lutStillTimer);
+        lutStillTimer = 0;
       }
-      lutStillAbort = null;
-    }
-    lutStillToken += 1;
-    if (previewLutStill) {
-      previewLutStill.hidden = true;
-      previewLutStill.removeAttribute("src");
-    }
-    if (lutStillObjectUrl) {
-      try {
-        URL.revokeObjectURL(lutStillObjectUrl);
-      } catch (_) {
-        /* ignore */
+      if (lutStillAbort) {
+        try {
+          lutStillAbort.abort();
+        } catch (_) {
+          /* ignore */
+        }
+        lutStillAbort = null;
       }
-      lutStillObjectUrl = "";
+      lutStillToken += 1;
+      if (previewLutStill) {
+        previewLutStill.hidden = true;
+        previewLutStill.removeAttribute("src");
+      }
+      if (lutStillObjectUrl) {
+        try {
+          URL.revokeObjectURL(lutStillObjectUrl);
+        } catch (_) {
+          /* ignore */
+        }
+        lutStillObjectUrl = "";
+      }
+      setChip("");
+      if (hadFrame) schedulePreviewBlit();
     }
-    setLutPreviewChip("");
-    schedulePreviewBlit();
+
+    function scheduleLutPreviewStill(clip, localS) {
+      if (!previewLutStill) return;
+      if (reuseDraft || !clip || (clip.dataset.kind !== "video" && clip.dataset.kind !== "photo")) {
+        clearLutPreviewStill();
+        return;
+      }
+      const look = readColorLook(clip);
+      const hsl = readHsl(clip);
+      const colorWheels = readColorWheels(clip);
+      const hslActive = !hslIsNeutral(hsl);
+      const wheelsActive = !colorWheelsIsNeutral(colorWheels);
+      const lookActive = colorLookNeedsStill(look, clip);
+      const managedStillActive = managedStillActiveFor(clip);
+      if (!lookActive && !hslActive && !wheelsActive && !managedStillActive) {
+        clearLutPreviewStill();
+        return;
+      }
+      // The proxy already contains grade + LUT + HSL + wheels at video
+      // resolution. Keep its frame for pause/seek/selection instead of
+      // overpainting a soft still JPEG. Spatial managed grades never claim
+      // WebGL readiness, so they stay on the CPU preview-frame path.
+      if (!managedStillActive && lutWebglReadyFor(clip)) {
+        clearLutPreviewStill();
+        return;
+      }
+      if (!managedStillActive && lutProxySrcFor(clip)) {
+        clearLutPreviewStill();
+        return;
+      }
+      if (
+        clip.dataset.imagePreviewDirty === "1" ||
+        clip.dataset.rampPreviewDirty === "1" ||
+        clip.dataset.hslPreviewDirty === "1" ||
+        clip.dataset.colorWheelsPreviewDirty === "1"
+      ) {
+        clearLutPreviewStill();
+        setChip(msgLutChipUpdating);
+        return;
+      }
+      if (state.playing && clip.dataset.kind !== "photo") {
+        clearLutPreviewStill();
+        // Looped playback without a color proxy still names the loop cause
+        // (issue #294). When a proxy is loaded the graded picture is shown.
+        const looped = forwardLoopActive(clip) || sectionRepeats(clip) > 1;
+        if (lutProxySrcFor(clip)) {
+          setChip("");
+        } else if (lutProxyPreparingFor(clip)) {
+          setChip(msgLutChipProxyPreparing);
+        } else if (looped && !lookActive && !hslActive && wheelsActive) {
+          setChip(msgColorWheelsChipLoopPlaying);
+        } else if (looped && !lookActive && hslActive) {
+          setChip(msgHslChipLoopPlaying);
+        } else if (looped) {
+          setChip(msgLutChipLoopPlaying);
+        } else if (!lookActive && !hslActive && wheelsActive) {
+          setChip(msgColorWheelsChipPlaying);
+        } else if (!lookActive && hslActive) {
+          setChip(msgHslChipPlaying);
+        } else {
+          setChip(msgLutChipPlaying);
+        }
+        return;
+      }
+      const studioId = clip.dataset.studioId;
+      if (!studioId) {
+        clearLutPreviewStill();
+        return;
+      }
+      // t_s is source offset from the clip in-point (same mapping as seekVideoLocal).
+      const sourceOff = lutStillSourceOffset(clip, localS);
+      const quant = quantizePreviewTime(sourceOff);
+      const storyQuant = quantizePreviewTime(state.projectTimeS);
+      const managed = managedGradeForClip(clip);
+      const managedKey = managed
+        ? `managed:${managed.revision}:${managed.evaluator}:${(managed.grade?.steps || [])
+            .map((step) => `${step?.id}:${step?.selection_id || ""}:${step?.enabled !== false ? 1 : 0}`)
+            .join(",")}`
+        : "";
+      const key = JSON.stringify([
+        studioId,
+        clip.dataset.mediaId,
+        clip.dataset.streamUrl,
+        clip.dataset.previewUrl,
+        clip.dataset.thumb,
+        quant,
+        storyQuant,
+        clip.dataset.sourceIn,
+        clip.dataset.sourceOut,
+        look,
+        readImageAdjust(clip),
+        hsl,
+        colorWheels,
+        clip.dataset.saturationRamp,
+        managedKey,
+      ]);
+      if (key === lutStillKey) return;
+      // Reject old responses now, including during the debounce and image decode.
+      clearLutPreviewStill();
+      owner = clip;
+      ownerSource = lutStillSourceIdentity(clip);
+      lutStillKey = key;
+      const token = lutStillToken;
+      setChip(msgLutChipUpdating);
+      lutStillTimer = window.setTimeout(async () => {
+        lutStillTimer = 0;
+        // The endpoint reads persisted settings. Do not race an in-flight edit.
+        await Promise.all([colorSaveChain, imageSaveChain, hslSaveChain, colorWheelsSaveChain]);
+        if (token !== lutStillToken) return;
+        // Managed grade cache may still be cold on first paint; warm it once
+        // so spatial selections do not leave the raw photo on screen.
+        if (managedStillActive || managedStillActiveFor(clip)) {
+          try {
+            await ensureManagedGradeCached(clip);
+          } catch (_) {
+            /* miss stays on legacy/look path */
+          }
+          if (token !== lutStillToken) return;
+        }
+        const controller = new AbortController();
+        lutStillAbort = controller;
+        const url = buildPreviewFrameUrl(studioId, {
+          t_s: quant,
+          story_s: storyQuant,
+          detail: 0,
+        });
+        fetch(url, {
+          cache: "no-store",
+          headers: { Accept: "image/jpeg" },
+          signal: controller.signal,
+        })
+          .then(async (res) => {
+            if (token !== lutStillToken) return null;
+            if (res.status === 409) {
+              failed = true;
+              if (clip.dataset.kind !== "photo") lutStillKey = "";
+              setChip(msgLutChipMissing);
+              previewLutStill.hidden = true;
+              return null;
+            }
+            if (!res.ok) {
+              failed = true;
+              if (clip.dataset.kind !== "photo") lutStillKey = "";
+              setChip(msgLutChipFailed);
+              previewLutStill.hidden = true;
+              return null;
+            }
+            return res.blob();
+          })
+          .then(async (blob) => {
+            if (!blob || token !== lutStillToken) return;
+            const objectUrl = URL.createObjectURL(blob);
+            const decoded = new Image();
+            decoded.src = objectUrl;
+            try {
+              await decoded.decode();
+            } catch (err) {
+              URL.revokeObjectURL(objectUrl);
+              throw err;
+            }
+            if (token !== lutStillToken) {
+              URL.revokeObjectURL(objectUrl);
+              return;
+            }
+            lutStillObjectUrl = objectUrl;
+            previewLutStill.src = objectUrl;
+            previewLutStill.hidden = false;
+            const hit = resolveAt(state.projectTimeS);
+            const composite =
+              hit &&
+              (hit.overlapClip ||
+                (loopOverlapS(clip) > 0 && sectionPoint(clip, hit.localS).blending));
+            const stillLabel = composite ? msgLutChipComposite : msgLutChipStill;
+            setChip(
+              lutProxyPreparingFor(clip)
+                ? `${stillLabel} · ${msgLutChipProxyPreparing}`
+                : stillLabel
+            );
+            drawPrivacyMasks();
+            schedulePreviewBlit();
+          })
+          .catch((err) => {
+            if (err && err.name === "AbortError") return;
+            if (token !== lutStillToken) return;
+            failed = true;
+            if (clip.dataset.kind !== "photo") lutStillKey = "";
+            setChip(msgLutChipFailed);
+            previewLutStill.hidden = true;
+          });
+      }, 120);
+    }
+
+    return {
+      schedule: scheduleLutPreviewStill,
+      setPrimary(value) {
+        showStatus = value;
+        if (value) setLutPreviewChip(status);
+      },
+      clear(clip = null) {
+        if (!clip || owner === clip) clearLutPreviewStill();
+      },
+      retryFailedPhoto() {
+        if (!failed || !owner || owner.dataset.kind !== "photo") return false;
+        clearLutPreviewStill();
+        return true;
+      },
+      clip: () => owner,
+      picture: () =>
+        owner && ownerSource === lutStillSourceIdentity(owner) && previewLayerReady(previewLutStill)
+          ? previewLutStill
+          : null,
+    };
+  }
+
+  let primaryLutStill = createLutStillOwner(previewLutStill, true);
+  const overlapLutStillImage = new Image();
+  overlapLutStillImage.hidden = true;
+  let overlapLutStill = createLutStillOwner(overlapLutStillImage, false);
+
+  function alignLutStillOwners(primary, overlap) {
+    // The previous primary becomes the outgoing layer at an overlap boundary.
+    // Move its decoded resource rather than clearing and rendering it again.
+    if (
+      primary !== primaryLutStill.clip() &&
+      ((overlap && overlap === primaryLutStill.clip()) ||
+        (primary && primary === overlapLutStill.clip()))
+    ) {
+      [primaryLutStill, overlapLutStill] = [overlapLutStill, primaryLutStill];
+      primaryLutStill.setPrimary(true);
+      overlapLutStill.setPrimary(false);
+    }
+  }
+
+  function clearLutPreviewStill(clip = null) {
+    primaryLutStill.clear(clip);
+    overlapLutStill.clear(clip);
+  }
+
+  function retryFailedPhotoStills() {
+    const primary = primaryLutStill.retryFailedPhoto();
+    const overlap = overlapLutStill.retryFailedPhoto();
+    return primary || overlap;
+  }
+
+  function clearVideoLutPreviewStill() {
+    const clip = primaryLutStill.clip();
+    if (clip && clip.dataset.kind === "video") primaryLutStill.clear();
   }
 
   function scheduleLutPreviewStill(clip, localS) {
-    if (!previewLutStill) return;
-    if (reuseDraft || compareBeforeAfter || !clip || (clip.dataset.kind !== "video" && clip.dataset.kind !== "photo")) {
-      clearLutPreviewStill();
-      return;
-    }
-    const look = readColorLook(clip);
-    const hsl = readHsl(clip);
-    const colorWheels = readColorWheels(clip);
-    const hslActive = !hslIsNeutral(hsl);
-    const wheelsActive = !colorWheelsIsNeutral(colorWheels);
-    const lookActive = colorLookNeedsStill(look, clip);
-    if (!lookActive && !hslActive && !wheelsActive) {
-      clearLutPreviewStill();
-      return;
-    }
-    // The proxy already contains grade + LUT + HSL + wheels at video
-    // resolution. Keep its frame for pause/seek/selection instead of
-    // overpainting a soft 720-edge JPEG.
-    if (lutWebglReadyFor(clip)) {
-      clearLutPreviewStill();
-      return;
-    }
-    if (lutProxySrcFor(clip)) {
-      clearLutPreviewStill();
-      return;
-    }
-    if (clip.dataset.imagePreviewDirty === "1" || clip.dataset.rampPreviewDirty === "1" ||
-        clip.dataset.hslPreviewDirty === "1" || clip.dataset.colorWheelsPreviewDirty === "1") {
-      clearLutPreviewStill();
-      setLutPreviewChip(msgLutChipUpdating);
-      return;
-    }
-    if (state.playing) {
-      clearLutPreviewStill();
-      if (lutProxySrcFor(clip)) {
-        setLutPreviewChip("");
-      } else if (lutProxyPreparingFor(clip)) {
-        setLutPreviewChip(msgLutChipProxyPreparing);
-      } else if (!lookActive && !hslActive && wheelsActive) {
-        setLutPreviewChip(msgColorWheelsChipPlaying);
-      } else if (!lookActive && hslActive) {
-        setLutPreviewChip(msgHslChipPlaying);
-      } else {
-        setLutPreviewChip(msgLutChipPlaying);
-      }
-      return;
-    }
-    const studioId = clip.dataset.studioId;
-    if (!studioId) {
-      clearLutPreviewStill();
-      return;
-    }
-    // t_s is source offset from the clip in-point (same mapping as seekVideoLocal).
-    const sourceOff = lutStillSourceOffset(clip, localS);
-    const quant = Math.round(sourceOff * 10) / 10;
-    const key = JSON.stringify([studioId, quant, clip.dataset.sourceIn,
-      clip.dataset.sourceOut, look, readImageAdjust(clip), hsl, colorWheels,
-      clip.dataset.saturationRamp]);
-    if (key === lutStillKey) return;
-    // Reject old responses now, including during the debounce and image decode.
-    clearLutPreviewStill();
-    lutStillKey = key;
-    const token = lutStillToken;
-    setLutPreviewChip(msgLutChipUpdating);
-    lutStillTimer = window.setTimeout(async () => {
-      lutStillTimer = 0;
-      // The endpoint reads persisted settings. Do not race an in-flight edit.
-      await Promise.all([colorSaveChain, imageSaveChain, hslSaveChain, colorWheelsSaveChain]);
-      if (token !== lutStillToken) return;
-      const controller = new AbortController();
-      lutStillAbort = controller;
-      const url = `/api/studio/${studioId}/preview-frame?t_s=${encodeURIComponent(String(quant))}&detail=0`;
-      fetch(url, { cache: "no-store", headers: { Accept: "image/jpeg" }, signal: controller.signal })
-        .then(async (res) => {
-          if (token !== lutStillToken) return null;
-          if (res.status === 409) {
-            lutStillKey = "";
-            setLutPreviewChip(msgLutChipMissing);
-            previewLutStill.hidden = true;
-            return null;
-          }
-          if (!res.ok) {
-            lutStillKey = "";
-            setLutPreviewChip(msgLutChipFailed);
-            previewLutStill.hidden = true;
-            return null;
-          }
-          return res.blob();
-        })
-        .then(async (blob) => {
-          if (!blob || token !== lutStillToken) return;
-          const objectUrl = URL.createObjectURL(blob);
-          const decoded = new Image();
-          decoded.src = objectUrl;
-          try {
-            await decoded.decode();
-          } catch (err) {
-            URL.revokeObjectURL(objectUrl);
-            throw err;
-          }
-          if (token !== lutStillToken) {
-            URL.revokeObjectURL(objectUrl);
-            return;
-          }
-          lutStillObjectUrl = objectUrl;
-          previewLutStill.src = objectUrl;
-          previewLutStill.hidden = false;
-          const hit = resolveAt(state.projectTimeS);
-          const composite = hit && (hit.overlapClip ||
-            (loopOverlapS(clip) > 0 && sectionPoint(clip, hit.localS).blending));
-          const stillLabel = composite ? msgLutChipComposite : msgLutChipStill;
-          setLutPreviewChip(
-            lutProxyPreparingFor(clip) ? `${stillLabel} · ${msgLutChipProxyPreparing}` : stillLabel
-          );
-          drawPrivacyMasks();
-          schedulePreviewBlit();
-        })
-        .catch((err) => {
-          if (err && err.name === "AbortError") return;
-          if (token !== lutStillToken) return;
-          lutStillKey = "";
-          setLutPreviewChip(msgLutChipFailed);
-          previewLutStill.hidden = true;
-        });
-    }, 120);
+    primaryLutStill.schedule(clip, localS);
+  }
+
+  function schedulePhotoOverlapStill(clip, localS) {
+    overlapLutStill.schedule(clip && clip.dataset.kind === "photo" ? clip : null, localS);
+  }
+
+  function renderedPreviewStillFor(media) {
+    const compared = colorComparison?.pictureFor(clipForPreviewMedia(media));
+    if (compared) return compared;
+    if (reuseDraft) return null;
+    const secondary = media === previewImageB;
+    if (!secondary && media !== previewImage && media !== previewVideo) return null;
+    const slot = secondary ? overlapLutStill : primaryLutStill;
+    const clip = slot.clip();
+    if (!clip || clipForPreviewMedia(media) !== clip) return null;
+    if (state.playing && clip.dataset.kind !== "photo") return null;
+    return slot.picture();
   }
 
   const lutProxyPrepare = new Map();
@@ -2834,7 +4285,10 @@ import {
   }
 
   function canvasFilterFrom(styleFilter) {
-    const text = String(styleFilter || "none").replace(/url\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+    const text = String(styleFilter || "none")
+      .replace(/url\([^)]*\)/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
     return text || "none";
   }
 
@@ -2851,9 +4305,196 @@ import {
   function selectedAdjustableClip() {
     if (!state.selected || state.selected.type !== "clip") return null;
     const clip = findClip(grid, state.selected.id);
+    if (!clip) return null;
     const kind = clipKind(clip);
-    if (!clip || (kind !== "video" && kind !== "photo")) return null;
-    return clip;
+    if (kind === "video" || kind === "photo") return clip;
+    // Collage leaf grading reuses the Color Workspace when a cell is selected.
+    if (
+      kind === "collage" &&
+      collageEditor &&
+      typeof collageEditor.getSelectedLeafId === "function" &&
+      collageEditor.getSelectedLeafId() &&
+      String(collageEditor.getSelectedLeafOwnerId?.() || "") === String(clip.dataset.studioId || "")
+    ) {
+      return clip;
+    }
+    return null;
+  }
+
+  function syncQuickLookChips(lookId) {
+    const selected = String(lookId || "");
+    document.querySelectorAll("[data-quick-look-chip]").forEach((button) => {
+      const active = button.dataset.quickLookChip === selected && selected !== "";
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-checked", active ? "true" : "false");
+    });
+  }
+
+  function lookDisplayName(lookId) {
+    const key = String(lookId || "");
+    if (!key) return root.dataset.lookCustom || "Custom";
+    const select = document.getElementById("inspector-quick-look");
+    const option = select && [...select.options].find((item) => item.value === key);
+    return (option && option.textContent) || key;
+  }
+
+  function currentScopeSourceTimeS() {
+    const clip = selectedAdjustableClip();
+    if (!clip) return 0;
+    try {
+      const hit = resolveAt(state.projectTimeS);
+      if (hit && String(hit.clip?.dataset?.studioId) === String(clip.dataset.studioId)) {
+        return Number(playSourceOffset(clip, hit.localS) || 0);
+      }
+      return 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function currentScopeView() {
+    const clip = selectedAdjustableClip();
+    const grade = managedGradeForClip(clip);
+    const gradeRevision =
+      grade?.revision != null
+        ? String(grade.revision)
+        : clip
+          ? String(clip.dataset.gradeRevision || "0")
+          : "";
+    const managedDigest = grade ? `managed:${gradeRevision}:${grade.evaluator || ""}` : "";
+    // While playing, keep the view key stable so 0.1s PTS advances do not
+    // clear measurements or reset the producer throttle. Scrub-while-paused
+    // still changes the seek token so reverse seeks drop the old frame.
+    const seekToken = state.playing
+      ? "playing"
+      : `t:${quantizePreviewScopeTime(currentScopeSourceTimeS()).toFixed(1)}`;
+    return {
+      projectId: String(projectId || ""),
+      clipId: clip ? String(clip.dataset.studioId || "") : "",
+      gradeRevision,
+      contextDigest: clip
+        ? [
+            managedDigest,
+            seekToken,
+            clip.dataset.colorLook || "",
+            clip.dataset.imageAdjust || "",
+            clip.dataset.hsl || "",
+            clip.dataset.colorWheels || "",
+            clip.dataset.detail || "",
+            clip.dataset.saturationRamp || "",
+            clip.dataset.quickLook || "",
+          ].join("|")
+        : "",
+      tapId: SCOPE_TAP_IDS.CLIP_POST_GRADE,
+    };
+  }
+
+  function refreshColorScopesTap(reason = "view-sync") {
+    colorScopes?.syncView();
+    colorScopeTap?.sync();
+    const capability = colorScopeTap?.probe?.() || currentScopeTapCapability();
+    if (capability?.available) {
+      void colorScopePreviewProducer?.refresh?.(reason);
+    } else {
+      colorScopePreviewProducer?.invalidate?.();
+    }
+  }
+
+  function syncColorScopesView() {
+    refreshColorScopesTap("view-sync");
+  }
+
+  function currentScopeTapCapability() {
+    const clip = selectedAdjustableClip();
+    const grade = managedGradeForClip(clip);
+    const managedReady = !!(
+      grade &&
+      grade.evaluator === "managed-sdr-v1" &&
+      clip &&
+      clip.dataset.available === "1"
+    );
+    // Display blit / CSS / raw JPEG / untagged WebGL stay refused.
+    // Managed preview-frame (#359) is eligible only via taggedCapturePlane.
+    return probeScopeTapCapability({
+      renderAdapterReady: managedReady,
+      taggedCapturePlane: managedPreviewTaggedCapturePlane(managedReady),
+      candidates: [
+        { id: "preview-blit", kind: "display-blit", hasFraming: true, hasComposite: true },
+        { id: "css-grade", kind: "css-filter" },
+        { id: "lut-still", kind: "jpeg-still" },
+        {
+          id: "lut-webgl",
+          kind: "webgl-lut",
+          profileTagged: false,
+          transferTagged: false,
+        },
+        {
+          id: "playback-proxy",
+          kind: "playback-proxy",
+          profileTagged: false,
+          transferTagged: false,
+          playing: Boolean(state.playing),
+          gradedProxyReady: false,
+        },
+      ],
+    });
+  }
+
+  function updateColorGradeSummary(clip) {
+    syncColorScopesView();
+    const panel = document.getElementById("inspector-image-panel");
+    const summary = document.getElementById("studio-color-grade-summary");
+    if (!panel || !summary) return;
+    if (!clip) {
+      summary.textContent = "";
+      return;
+    }
+    const lookId = clip.dataset.quickLook || "";
+    const adjust = readImageAdjust(clip);
+    const look = readColorLook(clip);
+    const detail = readDetail(clip);
+    const ramp = readSaturationRamp(clip);
+    const parts = buildColorGradeSummaryParts(
+      {
+        lookId,
+        lookName: lookDisplayName(lookId),
+        basicActive: !imageAdjustIsNeutral({
+          ...adjust,
+          highlights: 0,
+          shadows: 0,
+          blacks: 0,
+        }),
+        conversionOn: Boolean(look.conversion_lut && look.conversion_confirmed),
+        creativeLutOn: Boolean(look.creative_lut),
+        hslActive: !hslIsNeutral(readHsl(clip)),
+        wheelsActive: !colorWheelsIsNeutral(readColorWheels(clip)),
+        tonalActive: Boolean(adjust.highlights || adjust.shadows || adjust.blacks),
+        detailActive: Boolean(detail && (detail.sharpen || detail.denoise)),
+        bwActive: Boolean(ramp && ramp.enabled),
+      },
+      {
+        look: panel.dataset.gradeLook,
+        sliders: panel.dataset.gradeSliders,
+        conversion: panel.dataset.gradeConversion,
+        creativeLut: panel.dataset.gradeCreativeLut,
+        hsl: panel.dataset.gradeHsl,
+        wheels: panel.dataset.gradeWheels,
+        tonal: panel.dataset.gradeTonal,
+        detail: panel.dataset.gradeDetail,
+        bw: panel.dataset.gradeBw,
+      }
+    );
+    summary.textContent = formatColorGradeSummary(
+      parts,
+      panel.dataset.gradeNeutral || "No color changes yet"
+    );
+  }
+
+  function refreshColorGradeSummaryFor(clip) {
+    const selected = selectedAdjustableClip();
+    if (!clip || !selected) return;
+    if (String(selected.dataset.studioId) !== String(clip.dataset.studioId)) return;
+    updateColorGradeSummary(clip);
   }
 
   function fillImageAdjust(clip) {
@@ -2865,24 +4506,45 @@ import {
       if (input) input.value = String(shown);
       if (valueEl) valueEl.textContent = String(shown);
     });
+    // Collage leaf grades store Quick Looks on the leaf; never overwrite with a
+    // clip-level managed creative preset cached on the same DOM node.
+    const leafActive = isCollageLeafGradeActive(clip);
+    let lookId = clip.dataset.quickLook || "";
+    if (!leafActive) {
+      const managed = managedGradeForClip(clip);
+      const managedPreset =
+        managed?.evaluator === "managed-sdr-v1"
+          ? managed?.grade?.extensions?.creative_preset?.id || ""
+          : "";
+      if (managedPreset) {
+        clip.dataset.quickLook = managedPreset;
+        lookId = managedPreset;
+      }
+    }
     const lookSelect = document.getElementById("inspector-quick-look");
-    if (lookSelect) lookSelect.value = clip.dataset.quickLook || "";
-    const compare = document.getElementById("inspector-look-compare");
-    if (compare) compare.checked = compareBeforeAfter;
+    if (lookSelect) lookSelect.value = lookId;
+    syncQuickLookChips(lookId);
     fillHsl(clip);
     fillColorWheels(clip);
     fillColorAnimationInspector(clip);
+    updateColorGradeSummary(clip);
   }
 
   function hslRangeFromControls(clip) {
     const base = readHsl(clip);
     const value = { ...(base.ranges[selectedHslRange] || neutralHslRange()) };
-    HSL_FIELDS.forEach(([key, inputId, valueId]) => {
+    HSL_FIELDS.forEach(([key, inputId, numberId]) => {
+      const pair = hslSliderPairs[key];
       const input = document.getElementById(inputId);
-      const valueEl = document.getElementById(valueId);
-      const shown = clampHslSlider(input ? input.value : value[key]);
+      const numberInput = document.getElementById(numberId);
+      const shown = pair
+        ? pair.getValue()
+        : clampHslSlider(input ? input.value : value[key]);
       value[key] = shown;
-      if (valueEl) valueEl.textContent = String(shown);
+      if (!pair) {
+        if (input) input.value = String(shown);
+        if (numberInput) numberInput.value = String(shown);
+      }
     });
     base.ranges[selectedHslRange] = value;
     return base;
@@ -2891,11 +4553,17 @@ import {
   function fillHsl(clip) {
     const hsl = readHsl(clip);
     const value = hsl.ranges[selectedHslRange] || neutralHslRange();
-    HSL_FIELDS.forEach(([key, inputId, valueId]) => {
+    HSL_FIELDS.forEach(([key, inputId, numberId]) => {
+      const pair = hslSliderPairs[key];
+      const shown = clampHslSlider(value[key]);
+      if (pair) {
+        pair.setValue(shown);
+        return;
+      }
       const input = document.getElementById(inputId);
-      const valueEl = document.getElementById(valueId);
-      if (input) input.value = String(value[key]);
-      if (valueEl) valueEl.textContent = String(value[key]);
+      const numberInput = document.getElementById(numberId);
+      if (input) input.value = String(shown);
+      if (numberInput) numberInput.value = String(shown);
     });
     document.querySelectorAll("[data-hsl-range]").forEach((button) => {
       const active = button.dataset.hslRange === selectedHslRange;
@@ -2931,39 +4599,109 @@ import {
     colorWheels.wheels[wheelId] = point;
     writeColorWheels(clip, colorWheels);
     fillColorWheels(clip);
+    updateColorGradeSummary(clip);
     setSaveState(false);
   }
 
-  async function applyQuickLook(clip, lookId) {
-    const studioId = clip.dataset.studioId;
-    const res = await fetch(`/api/studio/${studioId}/look`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ id: lookId || "" }),
+  const quickLookRequestTokens = new Map();
+  const quickLookSaveQueue = createSerialRequestQueue();
+
+  async function applyQuickLook(clip, lookId, { applyResponse = true } = {}) {
+    const studioId = String(clip.dataset.studioId);
+    const token = beginRequestToken(quickLookRequestTokens, studioId);
+    const desiredLook = lookId || "";
+    const outcome = await runLatestQueuedRequest({
+      store: quickLookRequestTokens,
+      key: studioId,
+      token,
+      queue: quickLookSaveQueue,
+      execute: async () => {
+        const leafId = collageLeafGradeTarget(studioId);
+        // Collage leaf grades stay on the classic look path (no managed grade).
+        if (!leafId) {
+          // Managed grades compile Quick Looks to inspectable primaries (#361).
+          let managed = managedGradeForClip(clip);
+          if (!managed) {
+            try {
+              managed = await fetchGrade(studioId);
+              cacheManagedGradeOnClip(clip, managed);
+            } catch (_err) {
+              managed = null;
+            }
+          }
+          if (managed && managed.evaluator === "managed-sdr-v1") {
+            const payload = await postGradeCommand(studioId, {
+              type: "apply_preset",
+              expectedRevision: managed.revision,
+              params: { preset_id: desiredLook },
+              historyGroup: `quick-look-${studioId}`,
+            });
+            const presetId =
+              payload?.grade?.extensions?.creative_preset?.id || desiredLook || "";
+            return { ok: true, quick_look: presetId, grade: payload };
+          }
+        }
+        const lookPayload = { id: desiredLook };
+        if (leafId) lookPayload.leaf_id = leafId;
+        const res = await fetch(`/api/studio/${studioId}/look`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify(lookPayload),
+        });
+        const body = await readJson(res);
+        if (!res.ok || !body || !body.ok) {
+          throw new Error((body && body.detail) || msgLookFailed);
+        }
+        return body;
+      },
     });
-    const body = await readJson(res);
-    if (!res.ok || !body || !body.ok) {
-      throw new Error((body && body.detail) || msgLookFailed);
+    if (outcome.superseded) return { superseded: true };
+    if (!applyResponse) {
+      setSaveState(true);
+      return { superseded: false };
     }
+    const body = outcome.result;
     if (body.image) writeImageAdjust(clip, body.image, true);
+    if (body.grade) {
+      cacheManagedGradeOnClip(clip, body.grade);
+      if (managedColorEditor?.fill) {
+        void managedColorEditor.fill();
+      }
+    }
+    applyLeafGradeCollageSpec(clip, body);
     clip.dataset.quickLook = body.quick_look || "";
-    fillImageAdjust(clip);
+    const selected = selectedAdjustableClip();
+    if (
+      shouldRefreshColorInspector({
+        clipId: studioId,
+        selectedId: selected && selected.dataset.studioId,
+        requestCurrent: isCurrentRequestToken(quickLookRequestTokens, studioId, token),
+      })
+    ) {
+      fillImageAdjust(clip);
+    } else {
+      refreshColorGradeSummaryFor(clip);
+    }
     applyPreviewGrades(resolveAt(state.projectTimeS));
     scheduleLutProxyPrepare(clip);
     setSaveState(true);
+    return { superseded: false };
   }
 
   function clearQuickLookLabel(clip) {
     if (!clip) return;
     if (!clip.dataset.quickLook) return;
     clip.dataset.quickLook = "";
-    const lookSelect = document.getElementById("inspector-quick-look");
-    if (lookSelect) lookSelect.value = "";
-    fetch(`/api/studio/${clip.dataset.studioId}/look`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ id: "" }),
-    }).catch(() => {});
+    const selected = selectedAdjustableClip();
+    if (selected && String(selected.dataset.studioId) === String(clip.dataset.studioId)) {
+      const lookSelect = document.getElementById("inspector-quick-look");
+      if (lookSelect) lookSelect.value = "";
+      syncQuickLookChips("");
+      updateColorGradeSummary(clip);
+    }
+    // Share the serialized Look queue so clear and Look PATCH cannot finish out of
+    // order. Do not apply the response image — local slider edits may be newer.
+    applyQuickLook(clip, "", { applyResponse: false }).catch(() => {});
   }
 
   function colorProfileDisplayLabel(token) {
@@ -2996,8 +4734,14 @@ import {
         creative_lut: String(parsed.creative_lut || ""),
         creative_strength: Math.max(
           0,
-          Math.min(100, Math.round(Number.isFinite(Number(parsed.creative_strength)) &&
-            parsed.creative_strength != null ? Number(parsed.creative_strength) : 100))
+          Math.min(
+            100,
+            Math.round(
+              Number.isFinite(Number(parsed.creative_strength)) && parsed.creative_strength != null
+                ? Number(parsed.creative_strength)
+                : 100
+            )
+          )
         ),
         conversion_confirmed: Boolean(parsed.conversion_confirmed),
       };
@@ -3009,14 +4753,15 @@ import {
   function writeColorLook(clip, look) {
     if (!clip) return;
     clip.dataset.colorLook = JSON.stringify(look || neutralColorLook());
-    clearLutPreviewStill();
+    clearLutPreviewStill(clip);
     scheduleLutProxyPrepare(clip);
     if (colorLookNeedsStill(look, clip)) setLutPreviewChip(msgLutChipUpdating);
   }
 
   let colorAnimationModel = { maxKeys: 8, minKeyGapS: 0.1, presets: [] };
   try {
-    colorAnimationModel = JSON.parse(root.dataset.colorAnimationModel || "{}") || colorAnimationModel;
+    colorAnimationModel =
+      JSON.parse(root.dataset.colorAnimationModel || "{}") || colorAnimationModel;
   } catch (_) {
     /* keep defaults */
   }
@@ -3043,7 +4788,7 @@ import {
     const hit = list.find((item) => item && item.id === id);
     if (!hit) return id;
     const lang = (document.documentElement.lang || "en").toLowerCase();
-    return lang.startsWith("de") ? (hit.label_de || hit.label_en || id) : (hit.label_en || id);
+    return lang.startsWith("de") ? hit.label_de || hit.label_en || id : hit.label_en || id;
   }
 
   function keyedColorAt(anim, localS, staticLutStrength) {
@@ -3376,10 +5121,13 @@ import {
           showFlash(root.dataset.colorAnimPlayhead || "Set the playhead inside the color bar.");
           return;
         }
-        const keys = anim && Array.isArray(anim.keys) ? anim.keys.map((key) => ({ ...key })) : [
-          { t: barStart, exposure: 0, contrast: 0, saturation: 0, warmth: 0 },
-          { t: barEnd, exposure: 0, contrast: 0, saturation: 0, warmth: 0 },
-        ];
+        const keys =
+          anim && Array.isArray(anim.keys)
+            ? anim.keys.map((key) => ({ ...key }))
+            : [
+                { t: barStart, exposure: 0, contrast: 0, saturation: 0, warmth: 0 },
+                { t: barEnd, exposure: 0, contrast: 0, saturation: 0, warmth: 0 },
+              ];
         if (keys.length >= 8) {
           showFlash(root.dataset.colorAnimMax || "At most 8 points.");
           return;
@@ -3388,13 +5136,19 @@ import {
           return;
         }
         const look = readColorLook(clip);
-        const staticStrength = look ? Math.max(0, Math.min(100, Math.round(Number(look.creative_strength) || 100))) : 100;
+        const staticStrength = look
+          ? Math.max(0, Math.min(100, Math.round(Number(look.creative_strength) || 100)))
+          : 100;
         const keyed = keyedColorAt(
           { bar: { start_s: barStart, end_s: barEnd }, keys },
           local,
           staticStrength
         ) || {
-          exposure: 0, contrast: 0, saturation: 0, warmth: 0, lut_strength: null,
+          exposure: 0,
+          contrast: 0,
+          saturation: 0,
+          warmth: 0,
+          lut_strength: null,
         };
         const point = {
           t: Math.round(local * 10) / 10,
@@ -3404,8 +5158,7 @@ import {
           warmth: keyed.warmth,
         };
         if (keyed.lut_strength != null || (look && look.creative_lut)) {
-          point.lut_strength =
-            keyed.lut_strength != null ? keyed.lut_strength : staticStrength;
+          point.lut_strength = keyed.lut_strength != null ? keyed.lut_strength : staticStrength;
         }
         keys.push(point);
         keys.sort((a, b) => Number(a.t) - Number(b.t));
@@ -3496,7 +5249,10 @@ import {
     const strengthField = document.getElementById("inspector-color-strength-field");
     const strengthInput = document.getElementById("inspector-color-strength");
     const strengthValue = document.getElementById("inspector-color-strength-value");
-    const hintKey = String(token || "").trim().toLowerCase().replace(/-/g, "_");
+    const hintKey = String(token || "")
+      .trim()
+      .toLowerCase()
+      .replace(/-/g, "_");
     const isDlogHint = hintKey === "dlog_m";
     const conversionOn = Boolean(look.conversion_lut && look.conversion_confirmed);
     if (profileValue) {
@@ -3531,9 +5287,7 @@ import {
     );
     if (creativeMissing) {
       creativeMissing.hidden = !creativeMissingFile;
-      creativeMissing.textContent = creativeMissingFile
-        ? msgColorLutMissing
-        : "";
+      creativeMissing.textContent = creativeMissingFile ? msgColorLutMissing : "";
     }
     if (strengthField) strengthField.hidden = !look.creative_lut;
     if (strengthInput) strengthInput.value = String(look.creative_strength);
@@ -3558,10 +5312,16 @@ import {
   }
 
   const detailControls = createDetailControls({
-    getSelectedClip: selectedAdjustableClip,
+    getSelectedClip: () => {
+      const clip = selectedAdjustableClip();
+      // Sharpen/denoise remain clip-row only; leave grades use HSL/image/LUT.
+      if (clip && isCollageLeafGradeActive(clip)) return null;
+      return clip;
+    },
     getClipById: detailClip,
     setSaved: setSaveState,
     showError: showFlash,
+    refresh: (clip) => refreshColorGradeSummaryFor(clip),
     errorMessage: msgDetailFailed,
   });
 
@@ -3570,8 +5330,28 @@ import {
     // Do not write section.open or section.hidden here.
     fillColorLook(clip);
     detailControls.fill(clip);
+    void (async () => {
+      const requestedStudioId = clip?.dataset?.studioId;
+      await managedColorEditor?.fill?.();
+      managedGradePreviewCache.cacheFillResult({
+        clip,
+        requestedStudioId,
+        editorStudioId: managedColorEditor?.currentStudioId?.(),
+        grade: managedColorEditor?.currentGrade?.(),
+      });
+      // Re-hydrate Quick Look chips from grade.extensions.creative_preset once
+      // the managed grade cache is warm (SSR look id stays empty for managed).
+      const selected = selectedAdjustableClip();
+      if (selected && String(selected.dataset.studioId) === String(requestedStudioId || "")) {
+        fillImageAdjust(selected);
+        // Cache was cold during the first applyPreviewGrades; spatial managed
+        // grades need a second pass so the CPU still overlays the raw photo.
+        applyPreviewGrades(resolveAt(state.projectTimeS));
+      }
+    })();
     const bwRamp = document.getElementById("inspector-saturation-ramp");
     if (bwRamp) bwRamp.hidden = !isVideo;
+    updateColorGradeSummary(clip);
   }
 
   let colorSaveChain = Promise.resolve();
@@ -3589,10 +5369,14 @@ import {
     const clip = clips().find((item) => String(item.dataset.studioId) === String(studioId));
     if (!clip) return;
     const look = readColorLook(clip);
+    const leafId = collageLeafGradeTarget(studioId);
+    if (clipKind(clip) === "collage" && !leafId) return;
+    const payload = { ...look };
+    if (leafId) payload.leaf_id = leafId;
     const res = await fetch(`/api/studio/${studioId}/color`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify(look),
+      body: JSON.stringify(payload),
     });
     const body = await readJson(res);
     if (!res.ok || !body || !body.ok) {
@@ -3602,12 +5386,16 @@ import {
       }
       throw new Error(detail || msgColorFailed);
     }
+    const stillSameLeaf =
+      !leafId || String(collageLeafGradeTarget(studioId) || "") === String(leafId);
     // A response for an older slider value must not overwrite a newer edit.
-    if (JSON.stringify(readColorLook(clip)) === JSON.stringify(look)) {
+    if (stillSameLeaf && JSON.stringify(readColorLook(clip)) === JSON.stringify(look)) {
       writeColorLook(clip, body.color_look || look);
     }
+    applyLeafGradeCollageSpec(clip, body);
     applyPreviewGrades(resolveAt(state.projectTimeS));
     if (
+      stillSameLeaf &&
       state.selected &&
       state.selected.type === "clip" &&
       String(state.selected.id) === String(studioId)
@@ -3707,6 +5495,7 @@ import {
   }
 
   let imageSaveChain = Promise.resolve();
+  const imageAdjustQueued = new Map();
 
   const imageAdjustSaver = createImageAdjustSaver({
     getClipById: (studioId) =>
@@ -3716,8 +5505,8 @@ import {
     isSelected: (studioId) =>
       Boolean(
         state.selected &&
-          state.selected.type === "clip" &&
-          String(state.selected.id) === String(studioId)
+        state.selected.type === "clip" &&
+        String(state.selected.id) === String(studioId)
       ),
     fill: fillImageAdjust,
     refreshPreview: () => {
@@ -3727,6 +5516,17 @@ import {
     setSaved: setSaveState,
     showError: showFlash,
     errorMessage: msgImageFailed,
+    leafIdFor: (studioId) => collageLeafGradeTarget(studioId),
+    queuedPayloadFor: (studioId) => imageAdjustQueued.get(String(studioId)) || null,
+    allowWithoutLeaf: (studioId, leafId) => {
+      const clip = clips().find((item) => String(item.dataset.studioId) === String(studioId));
+      if (clip && clipKind(clip) === "collage") return Boolean(leafId);
+      return true;
+    },
+    onResponse: (clip, body) => {
+      if (clip?.dataset?.studioId) imageAdjustQueued.delete(String(clip.dataset.studioId));
+      applyLeafGradeCollageSpec(clip, body);
+    },
     serialize: (run) => {
       const next = imageSaveChain.then(run);
       imageSaveChain = next.catch(() => {});
@@ -3738,28 +5538,53 @@ import {
   function queueImageAdjustSave(clip) {
     const studioId = clip && clip.dataset.studioId;
     if (!studioId) return;
+    const leafId = collageLeafGradeTarget(studioId);
+    if (clipKind(clip) === "collage" && !leafId) return;
+    imageAdjustQueued.set(String(studioId), {
+      leafId,
+      adjust: readImageAdjust(clip),
+    });
     imageAdjustSaver.queue(studioId).catch((err) => {
+      imageAdjustQueued.delete(String(studioId));
       showFlash((err && err.message) || msgImageFailed);
     });
   }
 
   let hslSaveChain = Promise.resolve();
   let hslSaveTimer = 0;
-  const hslPendingStudioIds = new Set();
+  const hslPendingByKey = new Map();
+
+  function collageLeafGradeTarget(studioId) {
+    if (!collageEditor || typeof collageEditor.getSelectedLeafId !== "function") {
+      return null;
+    }
+    const leafId = collageEditor.getSelectedLeafId();
+    const ownerId = collageEditor.getSelectedLeafOwnerId?.();
+    if (!leafId || !ownerId) return null;
+    if (String(ownerId) !== String(studioId)) return null;
+    return String(leafId);
+  }
 
   function queueHslSave(clip) {
     const studioId = clip && clip.dataset.studioId;
     if (!studioId) return;
-    hslPendingStudioIds.add(String(studioId));
+    const leafId = collageLeafGradeTarget(studioId);
+    if (clipKind(clip) === "collage" && !leafId) return;
+    const key = `${studioId}:${leafId || ""}`;
+    hslPendingByKey.set(key, {
+      studioId: String(studioId),
+      leafId,
+      hsl: readHsl(clip),
+    });
     if (hslSaveTimer) window.clearTimeout(hslSaveTimer);
-    // Rapid slider releases coalesce into the latest per-clip settings.
+    // Rapid slider releases coalesce into the latest per-clip/leaf settings.
     hslSaveTimer = window.setTimeout(() => {
       hslSaveTimer = 0;
-      const pendingIds = [...hslPendingStudioIds];
-      hslPendingStudioIds.clear();
-      pendingIds.forEach((pendingId) => {
+      const pending = [...hslPendingByKey.values()];
+      hslPendingByKey.clear();
+      pending.forEach((entry) => {
         hslSaveChain = hslSaveChain
-          .then(() => saveHsl(pendingId))
+          .then(() => saveHsl(entry.studioId, entry))
           .catch((err) => {
             showFlash((err && err.message) || msgHslFailed);
           });
@@ -3767,49 +5592,67 @@ import {
     }, 150);
   }
 
-  async function saveHsl(studioId) {
+  async function saveHsl(studioId, queued = null) {
     const clip = clips().find((item) => String(item.dataset.studioId) === String(studioId));
     if (!clip) return;
-    const hsl = readHsl(clip);
+    const hsl = queued?.hsl || readHsl(clip);
+    const leafId =
+      queued && Object.prototype.hasOwnProperty.call(queued, "leafId")
+        ? queued.leafId
+        : collageLeafGradeTarget(studioId);
+    if (clipKind(clip) === "collage" && !leafId) return;
+    const payload = { ranges: hsl.ranges };
+    if (leafId) payload.leaf_id = leafId;
     const res = await fetch(`/api/studio/${studioId}/hsl`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ ranges: hsl.ranges }),
+      body: JSON.stringify(payload),
     });
     const body = await readJson(res);
     if (!res.ok || !body || !body.ok) {
       throw new Error((body && body.detail) || msgHslFailed);
     }
-    if (JSON.stringify(readHsl(clip)) === JSON.stringify(hsl)) {
+    const stillSameLeaf =
+      !leafId || String(collageLeafGradeTarget(studioId) || "") === String(leafId);
+    if (stillSameLeaf && JSON.stringify(readHsl(clip)) === JSON.stringify(hsl)) {
       writeHsl(clip, body.hsl || hsl, true);
     }
     if (
+      stillSameLeaf &&
       state.selected &&
       state.selected.type === "clip" &&
       String(state.selected.id) === String(studioId)
     ) {
       fillHsl(clip);
     }
+    applyLeafGradeCollageSpec(clip, body);
     applyPreviewGrades(resolveAt(state.projectTimeS));
     setSaveState(true);
   }
 
   let colorWheelsSaveChain = Promise.resolve();
   let colorWheelsSaveTimer = 0;
-  const colorWheelsPendingStudioIds = new Set();
+  const colorWheelsPendingByKey = new Map();
 
   function queueColorWheelsSave(clip) {
     const studioId = clip && clip.dataset.studioId;
     if (!studioId) return;
-    colorWheelsPendingStudioIds.add(String(studioId));
+    const leafId = collageLeafGradeTarget(studioId);
+    if (clipKind(clip) === "collage" && !leafId) return;
+    const key = `${studioId}:${leafId || ""}`;
+    colorWheelsPendingByKey.set(key, {
+      studioId: String(studioId),
+      leafId,
+      colorWheels: readColorWheels(clip),
+    });
     if (colorWheelsSaveTimer) window.clearTimeout(colorWheelsSaveTimer);
     colorWheelsSaveTimer = window.setTimeout(() => {
       colorWheelsSaveTimer = 0;
-      const pendingIds = [...colorWheelsPendingStudioIds];
-      colorWheelsPendingStudioIds.clear();
-      pendingIds.forEach((pendingId) => {
+      const pending = [...colorWheelsPendingByKey.values()];
+      colorWheelsPendingByKey.clear();
+      pending.forEach((entry) => {
         colorWheelsSaveChain = colorWheelsSaveChain
-          .then(() => saveColorWheels(pendingId))
+          .then(() => saveColorWheels(entry.studioId, entry))
           .catch((err) => {
             showFlash((err && err.message) || msgColorWheelsFailed);
           });
@@ -3817,29 +5660,40 @@ import {
     }, 150);
   }
 
-  async function saveColorWheels(studioId) {
+  async function saveColorWheels(studioId, queued = null) {
     const clip = clips().find((item) => String(item.dataset.studioId) === String(studioId));
     if (!clip) return;
-    const colorWheels = readColorWheels(clip);
+    const colorWheels = queued?.colorWheels || readColorWheels(clip);
+    const leafId =
+      queued && Object.prototype.hasOwnProperty.call(queued, "leafId")
+        ? queued.leafId
+        : collageLeafGradeTarget(studioId);
+    if (clipKind(clip) === "collage" && !leafId) return;
+    const payload = { wheels: colorWheels.wheels };
+    if (leafId) payload.leaf_id = leafId;
     const res = await fetch(`/api/studio/${studioId}/color-wheels`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ wheels: colorWheels.wheels }),
+      body: JSON.stringify(payload),
     });
     const body = await readJson(res);
     if (!res.ok || !body || !body.ok) {
       throw new Error((body && body.detail) || msgColorWheelsFailed);
     }
-    if (JSON.stringify(readColorWheels(clip)) === JSON.stringify(colorWheels)) {
+    const stillSameLeaf =
+      !leafId || String(collageLeafGradeTarget(studioId) || "") === String(leafId);
+    if (stillSameLeaf && JSON.stringify(readColorWheels(clip)) === JSON.stringify(colorWheels)) {
       writeColorWheels(clip, body.color_wheels || colorWheels, true);
     }
     if (
+      stillSameLeaf &&
       state.selected &&
       state.selected.type === "clip" &&
       String(state.selected.id) === String(studioId)
     ) {
       fillColorWheels(clip);
     }
+    applyLeafGradeCollageSpec(clip, body);
     applyPreviewGrades(resolveAt(state.projectTimeS));
     setSaveState(true);
   }
@@ -3927,7 +5781,10 @@ import {
   function newMaskId() {
     const bytes = new Uint8Array(5);
     if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(bytes);
-    else bytes.forEach((_, index) => { bytes[index] = Math.floor(Math.random() * 256); });
+    else
+      bytes.forEach((_, index) => {
+        bytes[index] = Math.floor(Math.random() * 256);
+      });
     const hex = [...bytes].map((value) => value.toString(16).padStart(2, "0")).join("");
     return `m${hex}`;
   }
@@ -3986,10 +5843,14 @@ import {
 
   function sourceWindowForMask(media, srcW, srcH) {
     const laidOut = media.getBoundingClientRect();
-    const frameW = previewFrame && previewFrame.clientWidth > 2 ? previewFrame.clientWidth : laidOut.width;
-    const frameH = previewFrame && previewFrame.clientHeight > 2 ? previewFrame.clientHeight : laidOut.height;
+    const frameW =
+      previewFrame && previewFrame.clientWidth > 2 ? previewFrame.clientWidth : laidOut.width;
+    const frameH =
+      previewFrame && previewFrame.clientHeight > 2 ? previewFrame.clientHeight : laidOut.height;
     const clip = clipForPreviewMedia(media);
-    const frame = clip ? readFrame(clip) : { zoom_start: 1, zoom_end: 1, x_start: 0.5, y_start: 0.5, x_end: 0.5, y_end: 0.5 };
+    const frame = clip
+      ? readFrame(clip)
+      : { zoom_start: 1, zoom_end: 1, x_start: 0.5, y_start: 0.5, x_end: 0.5, y_end: 0.5 };
     const hit = resolveAt(state.projectTimeS);
     const localS =
       clip && hit && hit.overlapClip === clip
@@ -4034,9 +5895,9 @@ import {
   }
 
   function paintPrivacyMask(ctx, media, mask, box, srcW, srcH) {
-    const rendered = !reuseDraft && !state.playing && (media === previewVideo || media === previewImage) &&
-      previewLayerReady(previewLutStill) ? previewLutStill : null;
-    const webgl = lutWebglCanvasFor(media);
+    const compared = colorComparison?.pictureFor(clipForPreviewMedia(media));
+    const rendered = renderedPreviewStillFor(media);
+    const webgl = compared ? null : lutWebglCanvasFor(media);
     const picture = webgl || rendered || media;
     if (webgl) {
       srcW = webgl.width;
@@ -4274,8 +6135,7 @@ import {
           clientX <= right + 12 &&
           clientY >= bottom - 18 &&
           clientY <= bottom + 12;
-        const inside =
-          clientX >= left && clientX <= right && clientY >= top && clientY <= bottom;
+        const inside = clientX >= left && clientX <= right && clientY >= top && clientY <= bottom;
         if (onResize || inside) {
           found = { mask, clip: layer.clip, resizing: onResize, rect };
         }
@@ -4326,9 +6186,7 @@ import {
     if (!layer) return false;
     const maskId = (box && box.dataset.maskId) || (geom && geom.mask && geom.mask.id) || "";
     const studioId =
-      (box && box.dataset.studioId) ||
-      (geom && geom.clip && geom.clip.dataset.studioId) ||
-      "";
+      (box && box.dataset.studioId) || (geom && geom.clip && geom.clip.dataset.studioId) || "";
     const clip =
       (geom && geom.clip) ||
       clips().find((item) => String(item.dataset.studioId) === String(studioId));
@@ -4619,10 +6477,19 @@ import {
       Math.abs(frame.y_start - 0.5) > 0.001 ||
       Math.abs(frame.x_end - 0.5) > 0.001 ||
       Math.abs(frame.y_end - 0.5) > 0.001;
+    const look = readColorLook(clip);
+    const detail = readDetail(clip);
     image.classList.toggle(
       "has-settings",
-      !imageAdjustIsNeutral(adjust) || ramp.enabled === true || frameActive ||
-        !hslIsNeutral(readHsl(clip)) || !colorWheelsIsNeutral(readColorWheels(clip))
+      !imageAdjustIsNeutral(adjust) ||
+        ramp.enabled === true ||
+        frameActive ||
+        !hslIsNeutral(readHsl(clip)) ||
+        !colorWheelsIsNeutral(readColorWheels(clip)) ||
+        !!(look.conversion_lut && look.conversion_confirmed) ||
+        !!look.creative_lut ||
+        !!(detail && (detail.sharpen || detail.denoise)) ||
+        !!clip.dataset.quickLook
     );
     const hud = readHud(clip);
     effects.classList.toggle("has-settings", readMasks(clip).length > 0 || hud.enabled === true);
@@ -4694,10 +6561,12 @@ import {
     const storyHandle = document.getElementById("studio-story-resize");
     if (workspace) {
       const savedBrowser = readStoredSize("orga-drone.studio.browserWidth", 200, 420);
-      if (savedBrowser != null) workspace.style.setProperty("--studio-browser-width", `${savedBrowser}px`);
+      if (savedBrowser != null)
+        workspace.style.setProperty("--studio-browser-width", `${savedBrowser}px`);
     }
     if (stage) {
-      const savedStory = readStoredSize("orga-drone.studio.storyHeight", 128, 480);
+      // Floor keeps story + audio + effect + soundtrack lanes visible without drag-up.
+      const savedStory = readStoredSize("orga-drone.studio.storyHeight", 300, 480);
       if (savedStory != null) stage.style.setProperty("--studio-story-height", `${savedStory}px`);
     }
     if (browserHandle && workspace && browser) {
@@ -4718,7 +6587,9 @@ import {
           browserHandle.classList.remove("is-dragging");
           window.removeEventListener("pointermove", move);
           window.removeEventListener("pointerup", up);
-          const width = Number.parseFloat(workspace.style.getPropertyValue("--studio-browser-width"));
+          const width = Number.parseFloat(
+            workspace.style.getPropertyValue("--studio-browser-width")
+          );
           if (Number.isFinite(width)) {
             try {
               localStorage.setItem("orga-drone.studio.browserWidth", String(Math.round(width)));
@@ -4744,8 +6615,8 @@ import {
         const originH = story.getBoundingClientRect().height;
         const move = (ev) => {
           const rect = stage.getBoundingClientRect();
-          const max = Math.min(480, Math.max(180, rect.height * 0.55));
-          const height = Math.round(Math.min(max, Math.max(128, originH + (originY - ev.clientY))));
+          const max = Math.min(480, Math.max(300, rect.height * 0.55));
+          const height = Math.round(Math.min(max, Math.max(300, originH + (originY - ev.clientY))));
           stage.style.setProperty("--studio-story-height", `${height}px`);
         };
         const up = () => {
@@ -4772,23 +6643,7 @@ import {
     document.querySelectorAll("[data-inspector-tab-button]").forEach((button) => {
       button.addEventListener("click", () => setInspectorTab(button.dataset.inspectorTabButton));
     });
-    document.addEventListener("keydown", (event) => {
-      if (event.key !== "Delete" && event.key !== "Backspace") return;
-      const active = document.activeElement;
-      const tag = active && active.tagName;
-      if (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        (active && active.isContentEditable)
-      ) {
-        return;
-      }
-      if (selectedEffectBar) return;
-      if (!privacyMaskDeleteActive()) return;
-      event.preventDefault();
-      removeSelectedMask();
-    });
+    // Mask Delete/Backspace is handled by dispatchDeleteShortcut.
   }
 
   function privacyMaskDeleteActive() {
@@ -4799,10 +6654,10 @@ import {
     const active = document.activeElement;
     const inMaskUi = Boolean(
       active &&
-        active.closest &&
-        (active.closest("#studio-preview-mask-handles") ||
-          active.closest("#inspector-masks") ||
-          active.closest("#mask-list"))
+      active.closest &&
+      (active.closest("#studio-preview-mask-handles") ||
+        active.closest("#inspector-masks") ||
+        active.closest("#mask-list"))
     );
     return clipPanel.dataset.tab === "effects" || inMaskUi;
   }
@@ -4981,6 +6836,13 @@ import {
   }
 
   function framePreviewProgress(clip, localS, sampleOverride) {
+    if (speedRampOf(clip)) {
+      const sample = sampleOverride ?? sectionSampleS(clip, localS);
+      return Math.max(
+        0,
+        Math.min(1, storyToSource(clip, sample) / Math.max(0.05, sourceDurationS(clip)))
+      );
+    }
     if (sampleOverride != null && Number.isFinite(sampleOverride)) {
       const duration = sectionRepeats(clip) > 1 ? sectionCycleS(clip) : clipDuration(clip);
       if (!(duration > 0)) return 0;
@@ -5066,9 +6928,7 @@ import {
     }
     const active = selectedAdjustableClip();
     const framing = active ? readFrame(active) : null;
-    const zooming = Boolean(
-      framing && (framing.zoom_start > 1.001 || framing.zoom_end > 1.001)
-    );
+    const zooming = Boolean(framing && (framing.zoom_start > 1.001 || framing.zoom_end > 1.001));
     if (previewFrame) previewFrame.classList.toggle("is-framing", zooming);
   }
 
@@ -5182,6 +7042,7 @@ import {
     if (previewImage) previewImage.hidden = true;
     clearVideoElement();
     hideTitlecard();
+    typeof collageEditor !== "undefined" && collageEditor ? collageEditor.hidePreview() : undefined;
     hideOverlayLayers();
     hideAnnotations();
     hidePrivacyMasks();
@@ -5203,6 +7064,7 @@ import {
     if (!previewImage) return;
     clearVideoElement();
     hideTitlecard();
+    typeof collageEditor !== "undefined" && collageEditor ? collageEditor.hidePreview() : undefined;
     if (previewPlaceholder) previewPlaceholder.hidden = true;
     previewImage.hidden = false;
     if (!src) {
@@ -5229,6 +7091,7 @@ import {
 
   function seekVideoLocal(localS, clip) {
     if (!previewVideo) return;
+    const token = syncToken;
     const inS = clip ? loopPlayInS(clip) : 0;
     const outS = clip ? loopPlayOutS(clip) : null;
     const lutProxy = lutProxyActiveFor(clip);
@@ -5237,11 +7100,13 @@ import {
       : { index: 0, offset: Math.max(0, localS), atEnd: false };
     videoLoopIndex = point.index;
     const speed = clip ? playbackSpeed(clip) : 1;
-    const mapped = clip && slowBarOf(clip) && speed >= 0.999
-      ? storyToSource(clip, point.offset)
-      : Math.max(0, point.offset) * speed;
+    const mapped =
+      clip && (speedRampOf(clip) || (slowBarOf(clip) && speed >= 0.999))
+        ? playSourceOffset(clip, point.offset)
+        : Math.max(0, point.offset) * speed;
     const target = clipMediaTarget(clip, mapped, inS);
     const apply = () => {
+      if (reuseDraft || token !== syncToken) return;
       try {
         applyClipPlayback(previewVideo, clip);
         let max = Number.isFinite(previewVideo.duration) ? previewVideo.duration : target;
@@ -5263,17 +7128,28 @@ import {
     if (!previewVideo) return;
     if (previewImage) previewImage.hidden = true;
     hideTitlecard();
+    typeof collageEditor !== "undefined" && collageEditor ? collageEditor.hidePreview() : undefined;
     if (previewPlaceholder) previewPlaceholder.hidden = true;
     previewVideo.hidden = false;
     applyVolume();
     const lutSrc = clip ? lutProxySrcFor(clip) : "";
     if (lutSrc && src === lutSrc) {
-      previewVideo.addEventListener("error", () => {
-        if (!clip || loadedVideoSrc !== lutSrc) return;
-        delete clip.dataset.lutProxyUrl;
-        loadedVideoSrc = "";
-        showVideo(videoSrcFor(clip), localS, { play: state.playing, clip });
-      }, { once: true });
+      previewVideo.addEventListener(
+        "error",
+        () => {
+          if (reuseDraft || !clip || loadedVideoSrc !== lutSrc) return;
+          delete clip.dataset.lutProxyUrl;
+          loadedVideoSrc = "";
+          showVideo(videoSrcFor(clip), localS, {
+            play: allowHtmlVideoAutoplay({
+              playing: state.playing,
+              seekSample: rampNeedsSeekPreview(speedRampOf(clip)),
+            }),
+            clip,
+          });
+        },
+        { once: true }
+      );
     }
     applyClipPlayback(previewVideo, clip);
     const needLoad = !src || loadedVideoSrc !== src;
@@ -5311,7 +7187,9 @@ import {
     suppressVideoClock = true;
     seekVideoLocal(localS, clip);
     // Allow clock after seek settles.
+    const token = syncToken;
     window.setTimeout(() => {
+      if (reuseDraft || token !== syncToken) return;
       suppressVideoClock = false;
     }, 50);
     if (play && state.playing) {
@@ -5325,6 +7203,7 @@ import {
     if (!previewTitlecard) return;
     if (previewImage) previewImage.hidden = true;
     clearVideoElement();
+    typeof collageEditor !== "undefined" && collageEditor ? collageEditor.hidePreview() : undefined;
     if (previewPlaceholder) previewPlaceholder.hidden = true;
     setPreviewLoading(false);
     const bg = clip.dataset.background || "dark";
@@ -5340,6 +7219,17 @@ import {
     }
   }
 
+  function showCollage(clip) {
+    if (previewImage) previewImage.hidden = true;
+    clearVideoElement();
+    hideTitlecard();
+    if (previewPlaceholder) previewPlaceholder.hidden = true;
+    setPreviewLoading(false);
+    typeof collageEditor !== "undefined" && collageEditor
+      ? collageEditor.renderPreview(clip)
+      : undefined;
+  }
+
   function fillTitlecardEl(el, titleEl, subEl, clip) {
     if (!el) return;
     const bg = clip.dataset.background || "dark";
@@ -5351,6 +7241,94 @@ import {
       subEl.textContent = sub;
       subEl.hidden = !sub;
     }
+  }
+
+  function clearCrossfadePreload({ pause = true } = {}) {
+    crossfadePreloadId = null;
+    if (previewVideoB) previewVideoB.__orgaFramePaintPending = false;
+    if (pause && previewVideoB && !previewVideoB.paused) {
+      try {
+        previewVideoB.pause();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
+  function prepareOutgoingCrossfade(hit) {
+    if (!state.playing || !previewVideoB || !hit || hit.overlapClip || !hit.clip) {
+      return false;
+    }
+    const clip = hit.clip;
+    if (clip.dataset.kind !== "video" || clip.dataset.canPlay !== "1") return false;
+    const applied = clip.dataset.appliedType || "cut";
+    if (
+      applied !== "crossfade" &&
+      applied !== "blur_dissolve" &&
+      applied !== "soft_wipe_left" &&
+      applied !== "soft_wipe_right" &&
+      applied !== "soft_wipe_up" &&
+      applied !== "soft_wipe_down"
+    ) {
+      return false;
+    }
+    const duration = Number(clip.dataset.appliedDuration) || 0;
+    if (duration <= 0 || loopOverlapS(clip) > 0) return false;
+    const list = clips().filter((c) => clipDuration(c) > 0);
+    if (hit.index + 1 >= list.length) return false;
+    const remaining = clipDuration(clip) - duration - (Number(hit.localS) || 0);
+    if (remaining <= 0 || remaining > 0.5) return false;
+    const id = String(clip.dataset.studioId);
+    const inS = loopPlayInS(clip);
+    const target = secondaryVideoTarget(
+      clip,
+      Math.max(0, sectionSampleS(clip, hit.localS)),
+      videoSrcFor(clip)
+    );
+    const seekSample = rampNeedsSeekPreview(speedRampOf(clip));
+    const mayPlay = allowHtmlVideoAutoplay({ playing: state.playing, seekSample });
+    const sync = () => {
+      if (crossfadePreloadId !== id || !state.playing) return;
+      try {
+        applyClipPlayback(previewVideoB, clip);
+        if (Math.abs((previewVideoB.currentTime || 0) - target) > 0.02) {
+          previewVideoB.currentTime = target;
+        }
+      } catch (_) {
+        /* ignore */
+      }
+      // Seek-sampled >16× previews must not thrash HTML autoplay on the preload layer.
+      if (mayPlay && previewVideoB.paused) {
+        previewVideoB.play().catch(() => {
+          /* the normal outgoing seek path remains the fallback */
+        });
+      }
+      if (!mayPlay && !previewVideoB.paused) {
+        try {
+          previewVideoB.pause();
+        } catch (_) {
+          /* ignore */
+        }
+      }
+    };
+    if (crossfadePreloadId === id) {
+      if (previewVideoB.readyState >= 1) sync();
+      return true;
+    }
+    clearCrossfadePreload();
+    const src = videoSrcFor(clip);
+    if (!src) return false;
+    crossfadePreloadId = id;
+    previewVideoB.hidden = true;
+    previewVideoB.muted = true;
+    previewVideoB.style.opacity = "";
+    if (previewVideoB.getAttribute("src") !== src) {
+      previewVideoB.src = src;
+      previewVideoB.load();
+    }
+    if (previewVideoB.readyState >= 1) sync();
+    else previewVideoB.addEventListener("loadedmetadata", sync, { once: true });
+    return true;
   }
 
   function showOutgoingLayer(clip, localS) {
@@ -5381,17 +7359,61 @@ import {
           previewVideoB.load();
         }
         const inS = loopPlayInS(clip);
-        const target = inS + Math.max(0, sectionSampleS(clip, localS)) * playbackSpeed(clip);
-        const apply = () => {
+        const speed = playbackSpeed(clip);
+        const target = secondaryVideoTarget(clip, Math.max(0, sectionSampleS(clip, localS)), src);
+        const seekSample = rampNeedsSeekPreview(speedRampOf(clip));
+        const mayPlay = allowHtmlVideoAutoplay({ playing: state.playing, seekSample });
+        const sync = () => {
           try {
             applyClipPlayback(previewVideoB, clip);
-            previewVideoB.currentTime = target;
+            const drift = Math.abs((previewVideoB.currentTime || 0) - target);
+            // Seek-sampled >16× previews must always snap; continuous playbackRate is off.
+            if (!mayPlay || drift > 0.04) previewVideoB.currentTime = target;
           } catch (_) {
             /* ignore */
           }
         };
-        if (previewVideoB.readyState >= 1) apply();
-        else previewVideoB.addEventListener("loadedmetadata", apply, { once: true });
+        const requestFramePaint = () => {
+          if (state.playing) {
+            previewVideoB.__orgaFramePaintPending = false;
+            return;
+          }
+          if (typeof previewVideoB.requestVideoFrameCallback !== "function") {
+            schedulePreviewBlit();
+            return;
+          }
+          if (previewVideoB.__orgaFramePaintPending) return;
+          previewVideoB.__orgaFramePaintPending = true;
+          previewVideoB.requestVideoFrameCallback(() => {
+            previewVideoB.__orgaFramePaintPending = false;
+            schedulePreviewBlit();
+          });
+        };
+        if (previewVideoB.readyState >= 1) {
+          sync();
+          requestFramePaint();
+        } else {
+          previewVideoB.addEventListener(
+            "loadedmetadata",
+            () => {
+              sync();
+              requestFramePaint();
+            },
+            { once: true }
+          );
+        }
+        if (mayPlay && previewVideoB.paused) {
+          previewVideoB.play().catch(() => {
+            /* drift correction still runs on the existing clock updates */
+          });
+        }
+        if (!mayPlay && !previewVideoB.paused) {
+          try {
+            previewVideoB.pause();
+          } catch (_) {
+            /* ignore */
+          }
+        }
         return;
       }
       if (previewImageB && thumb) {
@@ -5426,15 +7448,20 @@ import {
       previewVideo.style.opacity = String(Math.max(0, 1 - eased));
     }
     const inS = loopPlayInS(clip);
-    const speed = playbackSpeed(clip);
-    const target = inS + Math.max(0, point.incomingOffset) * speed;
+    const incomingLocal = Math.max(0, point.incomingOffset);
+    const speed = speedRampOf(clip)
+      ? rampSpeed(speedRampOf(clip), inS + playSourceOffset(clip, incomingLocal))
+      : playbackSpeed(clip);
+    // Proxies start at 0 for trimmed sources; reuse the shared secondary mapper.
+    const target = secondaryVideoTarget(clip, incomingLocal, src);
     if (previewVideoB.getAttribute("src") !== src) {
       previewVideoB.src = src;
       previewVideoB.load();
     }
     const seek = () => {
       try {
-        if (previewVideoB.playbackRate !== speed) previewVideoB.playbackRate = speed;
+        const applied = clampPreviewPlaybackRate(speed);
+        if (previewVideoB.playbackRate !== applied) previewVideoB.playbackRate = applied;
         const drift = Math.abs((previewVideoB.currentTime || 0) - target);
         if (drift > 0.12) previewVideoB.currentTime = target;
       } catch (_) {
@@ -5443,12 +7470,16 @@ import {
     };
     if (previewVideoB.readyState >= 1) seek();
     else previewVideoB.addEventListener("loadedmetadata", seek, { once: true });
-    if (state.playing && previewVideoB.paused) {
+    const mayPlay = allowHtmlVideoAutoplay({
+      playing: state.playing,
+      seekSample: rampNeedsSeekPreview(speedRampOf(clip)),
+    });
+    if (mayPlay && previewVideoB.paused) {
       previewVideoB.play().catch(() => {
         /* the outgoing picture still advances */
       });
     }
-    if (!state.playing && !previewVideoB.paused) {
+    if (!mayPlay && !previewVideoB.paused) {
       try {
         previewVideoB.pause();
       } catch (_) {
@@ -5458,6 +7489,49 @@ import {
     return true;
   }
 
+  function overlapLayers() {
+    return [
+      previewImage,
+      previewVideo,
+      previewTitlecard,
+      previewImageB,
+      previewVideoB,
+      previewTitlecardB,
+    ];
+  }
+
+  function clearOverlapPaint() {
+    overlapLayers().forEach((el) => {
+      if (!el) return;
+      el.style.filter = "";
+      el.style.maskImage = "";
+      el.style.webkitMaskImage = "";
+    });
+  }
+
+  function paintOverlap(hit, progress) {
+    clearOverlapPaint();
+    const type = hit && hit.overlapClip ? hit.overlapClip.dataset.appliedType || "cut" : "cut";
+    if (type === "blur_dissolve") {
+      const radius = blurRadiusPx(progress);
+      overlapLayers().forEach((el) => {
+        if (el && !el.hidden) el.style.filter = `blur(${radius}px)`;
+      });
+      return;
+    }
+    const mask = wipeMask(type, progress);
+    if (!mask) return;
+    [previewImage, previewVideo, previewTitlecard].forEach((el) => {
+      if (!el || el.hidden) return;
+      el.style.opacity = "1";
+      el.style.maskImage = mask;
+      el.style.webkitMaskImage = mask;
+    });
+    [previewImageB, previewVideoB, previewTitlecardB].forEach((el) => {
+      if (el && !el.hidden) el.style.opacity = "1";
+    });
+  }
+
   function applyTransitionPreview(hit) {
     const loopPoint =
       hit && hit.clip && !hit.overlapClip && loopOverlapS(hit.clip) > 0
@@ -5465,16 +7539,19 @@ import {
         : null;
     const loopBlend = !!(loopPoint && loopPoint.blending && showLoopIncoming(hit.clip, loopPoint));
     const overlap = !loopBlend && hit && hit.overlapClip && hit.crossfadeProgress != null;
+    if (loopBlend) {
+      crossfadePreloadId = null;
+      if (typeof clearOverlapPaint === "function") clearOverlapPaint();
+    }
+    const preloading = !overlap && !loopBlend && prepareOutgoingCrossfade(hit);
     if (!overlap && !loopBlend) {
       if (previewImageB) {
         previewImageB.hidden = true;
         previewImageB.style.opacity = "";
       }
       if (previewVideoB) {
-        try {
-          previewVideoB.pause();
-        } catch (_) {
-          /* ignore */
+        if (!preloading) {
+          clearCrossfadePreload();
         }
         previewVideoB.hidden = true;
         previewVideoB.style.opacity = "";
@@ -5486,12 +7563,16 @@ import {
       if (previewImage) previewImage.style.opacity = "";
       if (previewVideo) previewVideo.style.opacity = "";
       if (previewTitlecard) previewTitlecard.style.opacity = "";
+      if (typeof clearOverlapPaint === "function") clearOverlapPaint();
     } else if (overlap) {
+      clearCrossfadePreload({ pause: false });
       showOutgoingLayer(hit.overlapClip, hit.overlapLocalS || 0);
       const progress = hit.crossfadeProgress;
       if (previewImage && !previewImage.hidden) previewImage.style.opacity = String(progress);
       if (previewVideo && !previewVideo.hidden) previewVideo.style.opacity = String(progress);
-      if (previewTitlecard && !previewTitlecard.hidden) previewTitlecard.style.opacity = String(progress);
+      if (previewTitlecard && !previewTitlecard.hidden)
+        previewTitlecard.style.opacity = String(progress);
+      if (typeof paintOverlap === "function") paintOverlap(hit, progress);
     }
     if (hit && hit.fadeBlackOpacity > 0.001 && previewFadeBlack) {
       previewFadeBlack.hidden = false;
@@ -5507,6 +7588,7 @@ import {
     applyFramePreview(hit);
     syncHud(hit);
     schedulePreviewBlit();
+    syncFullscreenControl();
   }
 
   // A CSS-sized video is rasterized in CSS pixels. Grade filters, zoom scale,
@@ -5520,8 +7602,14 @@ import {
   function previewBackingRatio(cssW, cssH) {
     let dpr = Number(window.devicePixelRatio);
     if (!Number.isFinite(dpr) || dpr < 1) dpr = 1;
-    dpr = Math.min(dpr, 3);
     const longEdge = Math.max(Number(cssW) || 0, Number(cssH) || 0);
+    // Fullscreen blit at native DPR / source size stutters on WebView2; keep a
+    // modest pixel budget and leave full quality to the non-fullscreen pane.
+    if (previewIsFullscreen()) {
+      if (!(longEdge > 0)) return 1;
+      return Math.max(0.25, Math.min(1, FULLSCREEN_PREVIEW_MAX_EDGE / longEdge));
+    }
+    dpr = Math.min(dpr, 3);
     if (longEdge > 0 && longEdge * dpr > 4096) dpr = Math.max(1, 4096 / longEdge);
     return dpr;
   }
@@ -5566,14 +7654,15 @@ import {
   }
 
   function drawPreviewLayer(ctx, media, frameW, frameH, rendered = null) {
-    if (!previewLayerReady(media)) return false;
-    const webgl = previewLutFrameFor(media, frameW, frameH);
+    if (!previewLayerReady(media) && !previewLayerReady(rendered)) return false;
+    const compared = colorComparison?.pictureFor(clipForPreviewMedia(media));
+    const webgl = compared ? null : previewLutFrameFor(media, frameW, frameH);
     if (webgl && previewFrame) {
       previewFrame.dataset.lutWebgl = "1";
       previewFrame.dataset.lutWebglWidth = String(webgl.width);
       previewFrame.dataset.lutWebglHeight = String(webgl.height);
     }
-    const picture = webgl || rendered || media;
+    const picture = compared || webgl || rendered || media;
     const srcW = picture.videoWidth || picture.naturalWidth || picture.width || 0;
     const srcH = picture.videoHeight || picture.naturalHeight || picture.height || 0;
     if (!srcW || !srcH) return false;
@@ -5583,11 +7672,13 @@ import {
     const alpha = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 1;
     if (alpha <= 0.001) return true;
     // WebGL output, server stills and LUT proxies already contain grade + LUT.
-    const proxyRendered = (media === previewVideo || media === previewVideoB) &&
+    const proxyRendered =
+      (media === previewVideo || media === previewVideoB) &&
       lutProxyActiveFor(clipForPreviewMedia(media));
-    const filter = webgl || rendered || proxyRendered
-      ? "none"
-      : canvasFilterFrom(media.style.filter);
+    const filter =
+      compared || webgl || rendered || proxyRendered
+        ? "none"
+        : canvasFilterFrom(media.style.filter);
     ctx.save();
     try {
       ctx.globalAlpha = alpha;
@@ -5634,7 +7725,12 @@ import {
       media.addEventListener("load", kick);
     });
     if (typeof ResizeObserver === "function") {
-      const observer = new ResizeObserver(() => schedulePreviewBlit());
+      const observer = new ResizeObserver(() => {
+        schedulePreviewBlit();
+        // Map/masks are placed in picture pixels; refresh when the frame size changes.
+        drawPrivacyMasks();
+        drawFlightMap(resolveAt(state.projectTimeS));
+      });
       observer.observe(previewFrame);
     }
     return canvas;
@@ -5643,6 +7739,13 @@ import {
   function paintPreviewBlit() {
     const canvas = ensurePreviewBlit();
     if (!canvas || !previewFrame) return;
+    if (previewIsFullscreen()) {
+      const hit = resolveAt(state.projectTimeS);
+      if (liveLutBlocksFullscreen(hit && hit.clip ? hit.clip : null)) {
+        document.exitFullscreen?.().catch(() => {});
+        syncFullscreenControl();
+      }
+    }
     const cssW = previewFrame.clientWidth;
     const cssH = previewFrame.clientHeight;
     if (cssW < 2 || cssH < 2) {
@@ -5663,7 +7766,14 @@ import {
     }
     const secondary = visibleSecondaryMedia();
     const primary = visiblePrimaryMedia();
-    if (!previewLayerReady(secondary) && !previewLayerReady(primary)) {
+    const renderedSecondary = renderedPreviewStillFor(secondary);
+    const rendered = renderedPreviewStillFor(primary);
+    if (
+      !previewLayerReady(secondary) &&
+      !previewLayerReady(primary) &&
+      !previewLayerReady(renderedSecondary) &&
+      !previewLayerReady(rendered)
+    ) {
       canvas.hidden = true;
       return;
     }
@@ -5672,26 +7782,31 @@ import {
     ctx.imageSmoothingQuality = "high";
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, cssW, cssH);
-    const drewSecondary = drawPreviewLayer(ctx, secondary, cssW, cssH);
-    const rendered = !reuseDraft && !state.playing && previewLayerReady(previewLutStill) ? previewLutStill : null;
+    const drewSecondary = drawPreviewLayer(ctx, secondary, cssW, cssH, renderedSecondary);
     const drewPrimary = drawPreviewLayer(ctx, primary, cssW, cssH, rendered);
     canvas.hidden = !(drewSecondary || drewPrimary);
   }
 
   function schedulePreviewBlit() {
+    colorComparison?.refresh();
     if (previewBlitRaf) return;
     previewBlitRaf = requestAnimationFrame(() => {
       previewBlitRaf = 0;
+      syncStoryClockFromVideo();
       paintPreviewBlit();
       const playing = [previewVideo, previewVideoB].some(
         (video) => video && !video.hidden && !video.paused && !video.ended
       );
-      if (playing) schedulePreviewBlit();
+      if (playing) {
+        refreshColorScopesTap("playback");
+        schedulePreviewBlit();
+      }
     });
   }
 
   function syncPreviewMedia({ seek = false } = {}) {
     if (reuseDraft) return;
+    if (seek) refreshColorScopesTap("seek");
     void seek;
     const hit = resolveAt(state.projectTimeS);
     if (!hit) {
@@ -5710,6 +7825,13 @@ import {
 
     if (kind === "title_card") {
       showTitlecard(clip);
+      applyTransitionPreview(hit);
+      updateCutEnabled();
+      return;
+    }
+
+    if (kind === "collage") {
+      showCollage(clip);
       applyTransitionPreview(hit);
       updateCutEnabled();
       return;
@@ -5734,7 +7856,13 @@ import {
         updateCutEnabled();
         return;
       }
-      showVideo(src, localS, { play: state.playing && !atEnd, clip });
+      showVideo(src, localS, {
+        play: allowHtmlVideoAutoplay({
+          playing: state.playing && !atEnd,
+          seekSample: rampNeedsSeekPreview(speedRampOf(clip)),
+        }),
+        clip,
+      });
       applyTransitionPreview(hit);
       updateCutEnabled();
       return;
@@ -5756,6 +7884,8 @@ import {
     updatePlayheadChrome();
 
     if (!fromVideo) {
+      retryFailedPhotoStills();
+      clearCrossfadePreload();
       syncPreviewMedia({ seek: true });
     } else {
       const hit = resolveAt(state.projectTimeS);
@@ -5800,6 +7930,42 @@ import {
     pausePlayback();
   }
 
+  function pausePreviewVideoLayers() {
+    for (const video of [previewVideo, previewVideoB]) {
+      if (!video) continue;
+      try {
+        if (!video.paused) video.pause();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
+  function hitNeedsSeekSample(hit) {
+    if (!hit) return false;
+    if (rampNeedsSeekPreview(speedRampOf(hit.clip))) return true;
+    return !!(hit.overlapClip && rampNeedsSeekPreview(speedRampOf(hit.overlapClip)));
+  }
+
+  function reconcileSeekSamplePreview(hit, nowMs) {
+    if (!hit || !hitNeedsSeekSample(hit)) {
+      applyTransitionPreview(hit);
+      return;
+    }
+    pausePreviewVideoLayers();
+    if (shouldReconcileSeekSample(lastSeekSampleMs, nowMs)) {
+      lastSeekSampleMs = nowMs;
+      // Keep the HTML decoder paused and snap both layers to Story-mapped source time.
+      seekVideoLocal(hit.localS, hit.clip);
+      applyTransitionPreview(hit);
+      pausePreviewVideoLayers();
+      return;
+    }
+    // Cadence gate: still refresh overlays/grades without a new decode seek.
+    applyTransitionPreview(hit);
+    pausePreviewVideoLayers();
+  }
+
   function wallClockTick(nowMs) {
     if (!state.playing) {
       stopWallClock();
@@ -5824,12 +7990,31 @@ import {
       return;
     }
     if (!before || before.clip !== after.clip) {
+      lastSeekSampleMs = 0;
       syncPreviewMedia({ seek: true });
       beginClockForActiveClip();
       syncMusicAudio();
       return;
     }
-    applyTransitionPreview(after);
+    if (hitNeedsSeekSample(after)) {
+      reconcileSeekSamplePreview(after, nowMs);
+    } else {
+      applyTransitionPreview(after);
+    }
+    if (
+      after.clip &&
+      after.clip.dataset.kind === "collage" &&
+      typeof collageEditor !== "undefined" &&
+      collageEditor
+    ) {
+      const spec = collageEditor.parseSpec?.(after.clip);
+      collageEditor.syncPlayback?.({
+        localS: after.localS || 0,
+        playing: true,
+        seek: false,
+        spec,
+      });
+    }
     syncMusicAudio();
     wallClockRaf = requestAnimationFrame(wallClockTick);
   }
@@ -5849,6 +8034,17 @@ import {
     }
     const kind = hit.clip.dataset.kind || "unknown";
     const canPlay = hit.clip.dataset.canPlay === "1";
+    // Speeds above the HTMLMediaElement ceiling cannot keep Story/music time
+    // honest via playbackRate alone. Drive Story from the wall clock and
+    // periodically seek both preview layers while keeping HTML video paused.
+    if (kind === "video" && canPlay && videoSrcFor(hit.clip) && hitNeedsSeekSample(hit)) {
+      pausePreviewVideoLayers();
+      lastSeekSampleMs = 0;
+      syncPreviewMedia({ seek: true });
+      pausePreviewVideoLayers();
+      startWallClock();
+      return;
+    }
     if (kind === "video" && canPlay && videoSrcFor(hit.clip)) {
       stopWallClock();
       syncPreviewMedia({ seek: true });
@@ -5884,6 +8080,88 @@ import {
     syncMusicAudio();
   }
 
+  function videoStoryPosition(playing, mediaTime) {
+    const inS = speedRampOf(playing) ? loopPlayInS(playing) : sourceInS(playing);
+    const speed = playbackSpeed(playing);
+    const reps = sectionRepeats(playing);
+    const cycle = sectionCycleS(playing);
+    const offset = clipOffsetFromMediaTime(
+      playing,
+      mediaTime,
+      speedRampOf(playing) ? sourceInS(playing) : inS
+    );
+    const within =
+      speedRampOf(playing) || (slowBarOf(playing) && speed >= 0.999)
+        ? sourceToStory(playing, offset)
+        : offset / speed;
+    const loopOverlap = forwardLoopOverlapS(playing);
+    const loopSpans = loopOverlap > 0 ? forwardLoopSpans(playing) : [];
+    let local = reps > 1 ? videoLoopIndex * cycle + within : within;
+    if (loopOverlap > 0 && loopSpans.length) {
+      const starts = forwardLoopStarts(loopSpans, loopOverlap);
+      const index = Math.max(0, Math.min(loopSpans.length - 1, videoLoopIndex));
+      local = (starts[index] || 0) + within;
+    }
+    return {
+      inS,
+      speed,
+      reps,
+      cycle,
+      loopOverlap,
+      loopSpans,
+      local,
+      next: clipStartTime(playing) + local,
+    };
+  }
+
+  // The native timeupdate event is coarse (about 4 Hz). Sample the canonical
+  // video-to-Story mapping on the preview paint tick so the playhead and the
+  // visible primary frame do not drift apart between events. This only advances
+  // the clock; transition layers and music stay on their existing update path,
+  // because re-running applyTransitionPreview here seeks the outgoing crossfade
+  // video every frame and it stops presenting pictures.
+  function syncStoryClockFromVideo() {
+    if (reuseDraft || !state.playing || suppressVideoClock || !previewVideo) return;
+    if (!previewVideo.getAttribute("src") && !previewVideo.currentSrc) return;
+    if (
+      previewVideo.paused ||
+      previewVideo.hidden ||
+      previewVideo.seeking ||
+      previewVideo.readyState < 2 ||
+      previewVideo.ended ||
+      wallClockRaf
+    ) {
+      return;
+    }
+    const playing = clips().find(
+      (c) => String(c.dataset.studioId) === String(state.activeStudioId)
+    );
+    if (!playing || playing.dataset.kind !== "video") return;
+    const position = videoStoryPosition(playing, previewVideo.currentTime || 0);
+    if (speedRampOf(playing)) applyClipPlayback(previewVideo, playing);
+    const secondary =
+      clipForPreviewMedia(previewVideoB) ||
+      (previewVideoB && !previewVideoB.hidden && loopOverlapS(playing) > 0 ? playing : null);
+    if (secondary && speedRampOf(secondary)) applyClipPlayback(previewVideoB, secondary);
+    const after = resolveAt(position.next);
+    if (!after) return;
+    if (after.clip !== playing) {
+      if (speedRampOf(playing) || speedRampOf(after.clip)) {
+        // Hand off once at the mapped boundary. Waiting for coarse native
+        // timeupdate would leave the playhead behind a ramped crossfade.
+        state.projectTimeS = position.next;
+        updatePlayheadChrome();
+        beginClockForActiveClip();
+        syncMusicAudio();
+      }
+      return;
+    }
+    if (Math.abs(position.next - state.projectTimeS) >= 0.001) {
+      state.projectTimeS = position.next;
+    }
+    updatePlayheadChrome();
+  }
+
   function onVideoTimeUpdate() {
     if (reuseDraft && previewVideo) {
       if (previewVideo.currentTime >= reuseDraft.outS - 0.02) previewVideo.pause();
@@ -5898,26 +8176,13 @@ import {
       applyTransitionPreview(resolveAt(state.projectTimeS));
       return;
     }
-    const inS = sourceInS(playing);
     const outS = sourceOutS(playing);
-    const speed = playbackSpeed(playing);
-    const reps = sectionRepeats(playing);
-    const cycle = sectionCycleS(playing);
     const mediaTime = previewVideo.currentTime || 0;
     applyClipPlayback(previewVideo, playing);
-    const offset = clipOffsetFromMediaTime(playing, mediaTime, inS);
-    const within = slowBarOf(playing) && speed >= 0.999
-      ? sourceToStory(playing, offset)
-      : offset / speed;
-    const loopOverlap = forwardLoopOverlapS(playing);
-    const loopSpans = loopOverlap > 0 ? forwardLoopSpans(playing) : [];
-    let local = reps > 1 ? videoLoopIndex * cycle + within : within;
-    if (loopOverlap > 0 && loopSpans.length) {
-      const starts = forwardLoopStarts(loopSpans, loopOverlap);
-      const index = Math.max(0, Math.min(loopSpans.length - 1, videoLoopIndex));
-      local = (starts[index] || 0) + within;
-    }
-    const next = clipStartTime(playing) + local;
+    const { inS, speed, reps, cycle, loopOverlap, loopSpans, local, next } = videoStoryPosition(
+      playing,
+      mediaTime
+    );
     if (Math.abs(next - state.projectTimeS) >= 0.01) {
       state.projectTimeS = next;
     }
@@ -5942,8 +8207,9 @@ import {
     if (loopOverlap > 0 && loopSpans.length) {
       const index = Math.max(0, Math.min(loopSpans.length - 1, videoLoopIndex));
       const span = loopSpans[index] || 0;
-      const endMedia = inS + span * speed;
-      if (index + 1 < loopSpans.length && mediaTime >= endMedia - 0.02) {
+      const mappedEnd = speedRampOf(playing) ? playSourceOffset(playing, span) : span * speed;
+      const endMedia = playEndMediaTime(lutProxyActiveFor(playing), inS, mappedEnd);
+      if (index + 1 < loopSpans.length && mediaReachedPlayEnd(mediaTime, endMedia, 0.02)) {
         if (loopSeeking) return;
         loopSeeking = true;
         videoLoopIndex = index + 1;
@@ -5962,7 +8228,11 @@ import {
         previewVideo.addEventListener("seeked", settle, { once: true });
         window.setTimeout(settle, 200);
         try {
-          previewVideo.currentTime = inS + loopOverlap * speed;
+          previewVideo.currentTime = proxyRelativeMediaTime(
+            lutProxyActiveFor(playing),
+            inS,
+            playSourceOffset(playing, loopOverlap)
+          );
         } catch (_) {
           settle();
         }
@@ -5979,8 +8249,17 @@ import {
       return;
     }
     // Section repeat and a hard-cut soundtrack loop seek the picture back to
-    // source in. Soundtrack time follows projectTimeS and is not restarted here.
-    if (reps > 1 && outS != null && mediaTime >= outS - 0.01 && videoLoopIndex + 1 < reps) {
+    // the start of the current play (proxy-local when a color proxy is loaded).
+    // Soundtrack time follows projectTimeS and is not restarted here.
+    const mappedCycleEnd = speedRampOf(playing)
+      ? playSourceOffset(playing, cycle)
+      : cycle * speed;
+    const cycleEndMedia = playEndMediaTime(
+      lutProxyActiveFor(playing),
+      inS,
+      mappedCycleEnd
+    );
+    if (reps > 1 && mediaReachedPlayEnd(mediaTime, cycleEndMedia, 0.01) && videoLoopIndex + 1 < reps) {
       if (loopSeeking) return;
       loopSeeking = true;
       videoLoopIndex += 1;
@@ -5998,7 +8277,7 @@ import {
       previewVideo.addEventListener("seeked", settle, { once: true });
       window.setTimeout(settle, 200);
       try {
-        previewVideo.currentTime = inS;
+        previewVideo.currentTime = proxyRelativeMediaTime(lutProxyActiveFor(playing), inS, 0);
       } catch (_) {
         settle();
       }
@@ -6009,7 +8288,12 @@ import {
       }
       return;
     }
-    if (outS != null && mediaTime >= outS - 0.05) {
+    const clipOutMedia = playEndMediaTime(
+      lutProxyActiveFor(playing),
+      inS,
+      speedRampOf(playing) ? playSourceOffset(playing, cycle) : cycle * speed
+    );
+    if (mediaReachedPlayEnd(mediaTime, clipOutMedia, 0.05)) {
       advanceToNextOrStop(after);
       return;
     }
@@ -6044,7 +8328,11 @@ import {
       state.projectTimeS = clipStartTime(hit.clip) + (starts[videoLoopIndex] || 0) + endedOverlap;
       updatePlayheadChrome();
       try {
-        previewVideo.currentTime = inS + endedOverlap * speed;
+        previewVideo.currentTime = proxyRelativeMediaTime(
+          lutProxyActiveFor(hit.clip),
+          inS,
+          playSourceOffset(hit.clip, endedOverlap)
+        );
       } catch (_) {
         /* ignore */
       }
@@ -6061,7 +8349,7 @@ import {
       state.projectTimeS = clipStartTime(hit.clip) + videoLoopIndex * sectionCycleS(hit.clip);
       updatePlayheadChrome();
       try {
-        previewVideo.currentTime = inS;
+        previewVideo.currentTime = proxyRelativeMediaTime(lutProxyActiveFor(hit.clip), inS, 0);
       } catch (_) {
         /* ignore */
       }
@@ -6087,11 +8375,7 @@ import {
           if (volumeInput) volumeInput.value = String(Math.round(state.volume * 100));
         }
         const timeline = data.timeline;
-        if (
-          timeline &&
-          typeof timeline === "object" &&
-          Number(timeline.projectId) === projectId
-        ) {
+        if (timeline && typeof timeline === "object" && Number(timeline.projectId) === projectId) {
           if (timeline.mode === "fit" || timeline.mode === "zoom") {
             state.timelineMode = timeline.mode;
           }
@@ -6127,6 +8411,313 @@ import {
   }
 
   const MUSIC_MAX_TRACKS = 8;
+  const sfxState = { clips: [] };
+  const sfxWaveforms = new Map();
+  let sfxWavePaintQueued = false;
+  try {
+    applySfxPayload(sfxState, JSON.parse(root.dataset.sfxPayload || '{"clips":[]}'));
+  } catch (_) {
+    sfxState.clips = [];
+  }
+  const msgSfxFailed = root.dataset.sfxFailed || "Could not save sound-effect settings.";
+  const msgSfxLimit = root.dataset.sfxLimit || "This story already has 16 sound effects.";
+  const msgSfxEmpty = root.dataset.sfxEmpty || "No sound effects yet";
+  const msgSfxPickerUnavailable =
+    root.dataset.sfxPickerUnavailable || "Choosing a sound effect needs the desktop app.";
+
+  function selectedSfxClip() {
+    if (state.selected.type !== "sfx") return null;
+    return sfxState.clips.find((c) => String(c.id) === String(state.selected.id)) || null;
+  }
+
+  function layoutSfxSpans() {
+    const trackEl = document.getElementById("studio-sfx-track");
+    const clipsEl = document.getElementById("studio-sfx-clips");
+    if (trackEl) {
+      trackEl.classList.toggle("is-selected", state.selected.type === "sfx");
+    }
+    const pps = totalDuration() > 0 ? timeToX(1) - timeToX(0) : timelinePxPerSecond();
+    renderSfxClips({
+      container: clipsEl,
+      clips: sfxState.clips,
+      pxPerSecond: Math.max(pps, 1),
+      selectedId: state.selected.type === "sfx" ? state.selected.id : null,
+      emptyLabel: msgSfxEmpty,
+      keyHint: trackEl?.dataset.sfxKeys || "",
+      onSelect: (id) => selectSfx(id),
+      onPointerDown: (event, clip) => onSfxPointerDown(event, clip),
+      onKeyDown: (event, clip) => onSfxKeyDown(event, clip),
+    });
+    queueSfxWavePaint();
+    ensureSfxWaveforms();
+  }
+
+  function queueSfxWavePaint() {
+    if (sfxWavePaintQueued) return;
+    sfxWavePaintQueued = true;
+    const paint = () => {
+      sfxWavePaintQueued = false;
+      paintVisibleSfxWaveforms();
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(paint);
+    else paint();
+  }
+
+  function paintVisibleSfxWaveforms() {
+    document.querySelectorAll(".studio-sfx-clip").forEach((el) => {
+      const clip = sfxState.clips.find((item) => String(item.id) === el.dataset.sfxId);
+      if (!clip) return;
+      let view = clip;
+      if (el.dataset.draftSfx) {
+        try {
+          view = { ...clip, ...JSON.parse(el.dataset.draftSfx) };
+        } catch (_) {
+          view = clip;
+        }
+      }
+      const waveform = sfxWaveforms.get(clip.waveform_url);
+      paintSfxWaveform(el.querySelector(".studio-sfx-wave"), waveform, view);
+      if (waveform && waveform.status === "ready") el.dataset.waveform = "ready";
+      else if (waveform && waveform.status === "unavailable") el.dataset.waveform = "unavailable";
+    });
+  }
+
+  function ensureSfxWaveforms() {
+    if (!projectId) return;
+    sfxState.clips.forEach((clip) => {
+      const url = clip.waveform_url;
+      if (!url || sfxWaveforms.has(url)) return;
+      sfxWaveforms.set(url, { status: "loading", peaks: [], duration_s: 0 });
+      fetch(url, { headers: { Accept: "application/json" } })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((body) => {
+          const ready =
+            body && body.status === "ready" && Array.isArray(body.peaks)
+              ? body
+              : { status: "unavailable", peaks: [], duration_s: 0 };
+          sfxWaveforms.set(url, ready);
+          queueSfxWavePaint();
+        })
+        .catch(() => {
+          sfxWaveforms.set(url, { status: "unavailable", peaks: [], duration_s: 0 });
+        });
+    });
+  }
+
+  function sfxDragMode(event) {
+    const edge = event.target.closest ? event.target.closest(".studio-sfx-edge") : null;
+    if (edge && edge.classList.contains("studio-sfx-edge-in")) return "start";
+    if (edge && edge.classList.contains("studio-sfx-edge-out")) return "end";
+    return "move";
+  }
+
+  function onSfxPointerDown(event, clip) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const mode = sfxDragMode(event);
+    const origin = clip;
+    const startX = event.clientX;
+    selectSfx(clip.id);
+    const el = document.querySelector(
+      `.studio-sfx-clip[data-sfx-id="${CSS.escape(String(clip.id))}"]`
+    );
+    if (!el) return;
+    const pps = timelinePxPerSecond() || 1;
+    const move = (ev) => {
+      const draft = sfxAfterDrag(origin, {
+        mode,
+        deltaStory: (ev.clientX - startX) / pps,
+      });
+      if (!draft) return;
+      const style = sfxClipStyle({ ...origin, ...draft }, pps);
+      el.style.left = style.left;
+      el.style.width = style.width;
+      el.dataset.draftSfx = JSON.stringify(draft);
+      paintSfxWaveform(
+        el.querySelector(".studio-sfx-wave"),
+        sfxWaveforms.get(origin.waveform_url),
+        { ...origin, ...draft }
+      );
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      const raw = el.dataset.draftSfx;
+      delete el.dataset.draftSfx;
+      if (!raw) return;
+      let draft = null;
+      try {
+        draft = JSON.parse(raw);
+      } catch (_) {
+        draft = null;
+      }
+      if (!draft) return;
+      if (
+        Math.abs(draft.start_s - (Number(origin.start_s) || 0)) < 0.001 &&
+        Math.abs(draft.source_in_s - (Number(origin.source_in_s) || 0)) < 0.001 &&
+        Math.abs(draft.source_out_s - (Number(origin.source_out_s) || 0)) < 0.001
+      ) {
+        return;
+      }
+      void patchSelectedSfx(draft);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  }
+
+  function onSfxKeyDown(event, clip) {
+    if (event.ctrlKey || event.metaKey || (event.altKey && event.shiftKey)) return;
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    event.stopPropagation();
+    const mode = event.altKey ? "start" : event.shiftKey ? "end" : "move";
+    const draft = sfxAfterDrag(clip, {
+      mode,
+      deltaStory: (event.key === "ArrowRight" ? 1 : -1) * 0.1,
+    });
+    if (!draft) return;
+    if (
+      Math.abs(draft.start_s - (Number(clip.start_s) || 0)) < 0.001 &&
+      Math.abs(draft.source_in_s - (Number(clip.source_in_s) || 0)) < 0.001 &&
+      Math.abs(draft.source_out_s - (Number(clip.source_out_s) || 0)) < 0.001
+    ) {
+      return;
+    }
+    if (state.selected.type !== "sfx" || String(state.selected.id) !== String(clip.id)) {
+      selectSfx(clip.id);
+    }
+    void patchSelectedSfx(draft).then(() => {
+      document
+        .querySelector(`.studio-sfx-clip[data-sfx-id="${CSS.escape(String(clip.id))}"]`)
+        ?.focus();
+    });
+  }
+
+  function fillSfxInspector(clip) {
+    const nameEl = document.querySelector("#inspector-sfx [data-field='sfx-name']");
+    if (nameEl) nameEl.textContent = clip.display_name || "SFX";
+    const startEl = document.getElementById("inspector-sfx-start");
+    const inEl = document.getElementById("inspector-sfx-source-in");
+    const outEl = document.getElementById("inspector-sfx-source-out");
+    const volEl = document.getElementById("inspector-sfx-volume");
+    const fadeInEl = document.getElementById("inspector-sfx-fade-in");
+    const fadeOutEl = document.getElementById("inspector-sfx-fade-out");
+    if (startEl) startEl.value = String(Number(clip.start_s) || 0);
+    if (inEl) inEl.value = String(Number(clip.source_in_s) || 0);
+    const fallbackOut =
+      Number(clip.source_out_s) || audibleSfxDurationS(clip) || Number(clip.duration_s) || 0;
+    if (outEl) outEl.value = String(fallbackOut);
+    if (volEl) volEl.value = String(Math.round((Number(clip.volume) || 0) * 100));
+    if (fadeInEl) fadeInEl.value = String(Number(clip.fade_in_s) || 0);
+    if (fadeOutEl) fadeOutEl.value = String(Number(clip.fade_out_s) || 0);
+  }
+
+  function selectSfx(id) {
+    clearTimedSelection();
+    state.selected = { type: "sfx", id: String(id) };
+    const clip = selectedSfxClip();
+    if (!clip) {
+      showInspector("inspector-empty");
+      layoutSfxSpans();
+      return;
+    }
+    fillSfxInspector(clip);
+    showInspector("inspector-sfx");
+    layoutSfxSpans();
+    updateRemoveEnabled();
+  }
+
+  async function addSfxClip() {
+    if (!projectId) return;
+    if (sfxState.clips.length >= SFX_MAX_CLIPS) {
+      showFlash(msgSfxLimit);
+      return;
+    }
+    try {
+      const path = await pickMusicPath();
+      if (!path) return;
+      setSaveState(false);
+      const saved = await fetch(`/api/studio/projects/${projectId}/sfx`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ path, start_s: state.projectTimeS || 0 }),
+      });
+      const body = await saved.json().catch(() => null);
+      if (!saved.ok || !body || !body.ok) {
+        if (body && body.detail === "sfx_limit") showFlash(msgSfxLimit);
+        else if (saved.status === 503) showFlash(msgSfxPickerUnavailable);
+        else showFlash(msgSfxFailed);
+        return;
+      }
+      applySfxPayload(sfxState, body);
+      layoutSfxSpans();
+      const last = sfxState.clips[sfxState.clips.length - 1];
+      if (last) selectSfx(last.id);
+      setSaveState(true);
+      syncHistoryButtons(true, false);
+      showFlash("");
+    } catch (_) {
+      showFlash(msgSfxFailed);
+    }
+  }
+
+  async function patchSelectedSfx(fields) {
+    if (!projectId) return;
+    const clip = selectedSfxClip();
+    if (!clip) return;
+    try {
+      setSaveState(false);
+      const saved = await fetch(`/api/studio/projects/${projectId}/sfx/${clip.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(fields),
+      });
+      const body = await saved.json().catch(() => null);
+      if (!saved.ok || !body || !body.ok) {
+        showFlash(msgSfxFailed);
+        return;
+      }
+      applySfxPayload(sfxState, body);
+      layoutSfxSpans();
+      const next = selectedSfxClip();
+      if (next) fillSfxInspector(next);
+      setSaveState(true);
+      syncHistoryButtons(true, false);
+      showFlash("");
+    } catch (_) {
+      showFlash(msgSfxFailed);
+    }
+  }
+
+  async function removeSelectedSfx() {
+    if (!projectId) return;
+    const clip = selectedSfxClip();
+    if (!clip) return;
+    try {
+      setSaveState(false);
+      const saved = await fetch(`/api/studio/projects/${projectId}/sfx/${clip.id}`, {
+        method: "DELETE",
+        headers: { Accept: "application/json" },
+      });
+      const body = await saved.json().catch(() => null);
+      if (!saved.ok || !body || !body.ok) {
+        showFlash(msgSfxFailed);
+        return;
+      }
+      applySfxPayload(sfxState, body);
+      state.selected = { type: null, id: null };
+      showInspector("inspector-empty");
+      layoutSfxSpans();
+      setSaveState(true);
+      syncHistoryButtons(true, false);
+      showFlash("");
+    } catch (_) {
+      showFlash(msgSfxFailed);
+    }
+  }
 
   function musicFromPayload(payload) {
     if (!payload) return null;
@@ -6148,11 +8739,23 @@ import {
     };
   }
 
-  function applyTracksPayload(payload) {
+  function applyTracksPayload(payload, { acceptRemoved = false } = {}) {
     const list = payload && Array.isArray(payload.tracks) ? payload.tracks : [];
     const startS = Number(payload && payload.music_start_s);
     if (Number.isFinite(startS)) state.musicStartS = Math.max(0, startS);
-    state.tracks = list.map(musicFromPayload).filter(Boolean);
+    const mapped = list.map(musicFromPayload).filter(Boolean);
+    state.tracks = acceptRemoved ? mapped : filterResurrectedMusicTracks(mapped, musicRemovedIds);
+  }
+
+  function beginMusicPlaylistMutation() {
+    return bumpMusicPlaylistRevision(musicPlaylistRevision);
+  }
+
+  function musicPlaylistMutationIsCurrent(mutationRev) {
+    return shouldApplyMusicPlaylistResponse(
+      musicPlaylistRevisionOf(musicPlaylistRevision),
+      mutationRev
+    );
   }
 
   function selectedMusicTrack() {
@@ -6454,7 +9057,82 @@ import {
     return true;
   }
 
+  const sfxAudioPool = [];
+
+  function ensureSfxAudioSlot(index) {
+    while (sfxAudioPool.length <= index) {
+      const el = document.createElement("audio");
+      el.preload = "metadata";
+      el.hidden = true;
+      document.getElementById("studio-sfx-audio-pool")?.appendChild(el);
+      sfxAudioPool.push(el);
+    }
+    return sfxAudioPool[index];
+  }
+
+  function syncSfxAudio() {
+    const storyT = state.projectTimeS;
+    const master = Number.isFinite(state.volume) ? state.volume : 1;
+    sfxState.clips.forEach((clip, index) => {
+      const el = ensureSfxAudioSlot(index);
+      const start = Math.max(0, Number(clip.start_s) || 0);
+      const duration = audibleSfxDurationS(clip);
+      const sourceIn = Math.max(0, Number(clip.source_in_s) || 0);
+      const local = storyT - start;
+      const active = !!clip.stream_url && duration > 0 && local >= -0.05 && local < duration;
+      if (!active) {
+        try {
+          el.pause();
+        } catch (_) {
+          /* ignore */
+        }
+        return;
+      }
+      if (el.dataset.sfxSrc !== String(clip.stream_url)) {
+        el.dataset.sfxSrc = String(clip.stream_url);
+        el.src = clip.stream_url;
+      }
+      const gain = sfxPreviewGain(
+        local,
+        duration,
+        Number(clip.fade_in_s) || 0,
+        Number(clip.fade_out_s) || 0
+      );
+      el.volume = Math.max(0, Math.min(1, master * (Number(clip.volume) || 0) * gain));
+      const playPos = sourceIn + Math.max(0, local);
+      try {
+        if (Math.abs((el.currentTime || 0) - playPos) > 0.35) {
+          el.currentTime = playPos;
+        }
+      } catch (_) {
+        /* ignore */
+      }
+      if (!state.playing) {
+        try {
+          el.pause();
+        } catch (_) {
+          /* ignore */
+        }
+        return;
+      }
+      const playPromise = el.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          /* autoplay / decode */
+        });
+      }
+    });
+    for (let i = sfxState.clips.length; i < sfxAudioPool.length; i += 1) {
+      try {
+        sfxAudioPool[i].pause();
+      } catch (_) {
+        /* ignore */
+      }
+    }
+  }
+
   function syncMusicAudio() {
+    syncSfxAudio();
     const hit = playlistHit(state.projectTimeS);
     if (!hit || !hit.track.streamUrl) {
       pauseMusicAudio();
@@ -6577,7 +9255,7 @@ import {
   function transitionOccupancyS(type, duration) {
     const seconds = Number(duration) || 0;
     if (type === "fade_black") return Math.max(0, seconds / 2);
-    if (type === "crossfade") return Math.max(0, seconds);
+    if (isOverlapType(type)) return Math.max(0, seconds);
     return 0;
   }
 
@@ -6684,8 +9362,7 @@ import {
     }
     const pushMark = (s, kind, label) => {
       const mark = document.createElement("span");
-      mark.className =
-        kind === "minor" ? "studio-ruler-mark is-minor" : "studio-ruler-mark";
+      mark.className = kind === "minor" ? "studio-ruler-mark is-minor" : "studio-ruler-mark";
       mark.style.left = `${timeToX(s)}px`;
       if (label) mark.textContent = label;
       rulerEl.appendChild(mark);
@@ -6702,14 +9379,84 @@ import {
     }
   }
 
-  function showInspector(kind) {
-    ["inspector-empty", "inspector-clip", "inspector-transition", "inspector-music", "inspector-titlecard"].forEach(
-      (id) => {
-        const el = document.getElementById(id);
-        if (el) el.hidden = id !== kind;
-      }
-    );
+  function showInspector(kind, options = {}) {
+    const also = Array.isArray(options.also) ? options.also : [];
+    const visible = new Set([kind, ...also].filter(Boolean));
+    [
+      "inspector-empty",
+      "inspector-clip",
+      "inspector-transition",
+      "inspector-music",
+      "inspector-sfx",
+      "inspector-titlecard",
+      "inspector-collage",
+    ].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.hidden = !visible.has(id);
+    });
     if (kind === "inspector-empty") fillEmptyInspector();
+  }
+
+  function applyLeafGradeCollageSpec(clip, body) {
+    if (!clip || !body || !body.collage_spec) return;
+    try {
+      clip.dataset.collageSpec = JSON.stringify(body.collage_spec);
+    } catch (_) {
+      /* ignore */
+    }
+    const ownsPreview =
+      state.selected &&
+      state.selected.type === "clip" &&
+      String(state.selected.id) === String(clip.dataset.studioId || "");
+    if (ownsPreview && collageEditor?.renderPreview) {
+      collageEditor.renderPreview(clip);
+    }
+    // Framing dialog shows a graded leaf still; refresh when Looks / HSL / LUT save.
+    if (ownsPreview && collageEditor?.refreshFrameModalGrade) {
+      collageEditor.refreshFrameModalGrade();
+    }
+  }
+
+  function isCollageLeafGradeActive(clip = null) {
+    const target = clip || selectedAdjustableClip();
+    if (!target || clipKind(target) !== "collage") return false;
+    return Boolean(collageLeafGradeTarget(target.dataset.studioId));
+  }
+
+  function syncLeafGradeUnsupportedChrome(leafActive, collageClip = null) {
+    const active = Boolean(leafActive);
+    // Quick Looks + classic LUT/HSL apply per leaf. Managed Color Workspace and
+    // clip-only advanced detail stay clip-scoped.
+    document.getElementById("inspector-quick-look")?.toggleAttribute("disabled", false);
+    document.querySelectorAll("[data-quick-look-chip]").forEach((btn) => {
+      btn.toggleAttribute("disabled", false);
+    });
+    document.getElementById("inspector-managed-color")?.toggleAttribute("hidden", active);
+    // Sharpen/denoise live in the advanced image section; hide the whole block
+    // for collage leaves so unsupported clip-only endpoints are not clickable.
+    document.getElementById("inspector-image-section-advanced")?.toggleAttribute("hidden", active);
+    // Clip / Effects / Overlays tabs are clip-scoped; keep Image for leaf grades.
+    ["clip", "effects", "overlays"].forEach((tab) => {
+      document
+        .querySelector(`[data-inspector-tab-button="${tab}"]`)
+        ?.toggleAttribute("hidden", active);
+    });
+    const removeForm = document.getElementById("inspector-remove-form");
+    if (removeForm) {
+      removeForm.hidden = active;
+      removeForm.toggleAttribute("inert", active);
+      if (active && collageClip) {
+        // Belt-and-suspenders: never leave a prior photo/video remove target.
+        setClipRemoveAction(removeForm, clipId(collageClip));
+      }
+    }
+    if (active) {
+      try {
+        setInspectorTab("image");
+      } catch (_) {
+        /* ignore */
+      }
+    }
   }
 
   function setClipRemoveAction(form, studioId) {
@@ -6736,12 +9483,10 @@ import {
     setClipRemoveAction(removeForm, clip.dataset.studioId);
   }
 
-  function selectClip(id, { movePlayhead = true, seekTimeS = null } = {}) {
-    if (reuseDraft) {
-      const draftClipId = reuseDraft.clip && clipId(reuseDraft.clip);
-      if (draftClipId == null || String(draftClipId) !== String(id)) cancelReuseDraft();
-      else return;
-    }
+  function selectClip(id, { movePlayhead = true, seekTimeS = null, controlRestore = false } = {}) {
+    if (reuseDraft) cancelReuseDraft();
+    if (!controlRestore) controlBridge?.noteLocalChange();
+    clearTimedSelection();
     state.selected = { type: "clip", id: String(id) };
     const clip = findClip(grid, id);
     if (!clip) {
@@ -6756,12 +9501,25 @@ import {
     });
     grid.querySelectorAll(".studio-transition").forEach((el) => el.classList.remove("is-selected"));
     layoutMusicSpans();
+    layoutClipAudio();
 
     if (kind === "title_card") {
       showInspector("inspector-titlecard");
       setInspectorHeading(kindLabels.title_card);
       fillTitlecardInspector(clip);
+      syncColorScopesView();
+    } else if (kind === "collage") {
+      setInspectorHeading(kindLabels.collage);
+      typeof collageEditor !== "undefined" && collageEditor
+        ? collageEditor.fillInspector(clip)
+        : undefined;
+      syncLeafGradeUnsupportedChrome(isCollageLeafGradeActive(clip), clip);
+      syncColorScopesView();
     } else {
+      typeof collageEditor !== "undefined" && collageEditor
+        ? collageEditor.hidePreview()
+        : undefined;
+      syncLeafGradeUnsupportedChrome(false, null);
       showInspector("inspector-clip");
       setInspectorHeading(kindLabels[kind] || kindLabels.unknown);
       const panel = document.getElementById("inspector-clip");
@@ -6773,8 +9531,7 @@ import {
       const dur = clipDuration(clip);
       const durationLine = panel.querySelector('[data-field="duration-line"]');
       if (durationLine) {
-        durationLine.textContent =
-          dur > 0 ? `${labelInStory}: ${dur.toFixed(1)} s` : "—";
+        durationLine.textContent = dur > 0 ? `${labelInStory}: ${dur.toFixed(1)} s` : "—";
       }
 
       const photoWrap = document.getElementById("inspector-photo-duration-wrap");
@@ -6807,7 +9564,9 @@ import {
           if (outEl && document.activeElement !== outEl) outEl.value = sourceOutS(clip).toFixed(2);
           if (repeatEl && document.activeElement !== repeatEl) {
             repeatEl.value = String(
-              forwardLoopActive(clip) ? Number(clip.dataset.sectionRepeats) || 1 : sectionRepeats(clip)
+              forwardLoopActive(clip)
+                ? Number(clip.dataset.sectionRepeats) || 1
+                : sectionRepeats(clip)
             );
           }
           fillForwardLoop(clip);
@@ -6821,7 +9580,10 @@ import {
       if (canImage) {
         fillImageAdjust(clip);
         fillImageInspectorSections(clip, isVideo);
+      } else {
+        syncColorScopesView();
       }
+      photoStillExport.sync();
       if (isVideo) fillSaturationRamp(clip);
       const overlayWrap = document.getElementById("inspector-overlays");
       if (overlayWrap) overlayWrap.hidden = !(isPhoto || isVideo);
@@ -6849,6 +9611,8 @@ import {
       } catch (_) {
         storedTab = "clip";
       }
+      // Photo focus prioritizes color tools without forcing a Story tab switch.
+      if (editingContext.isPhoto() && isPhoto) storedTab = "image";
       setInspectorTab(storedTab);
       refreshInspectorTabMarks(clip);
     }
@@ -6872,6 +9636,9 @@ import {
   }
 
   function fillSpeedInspector(clip, isVideo) {
+    rampEditor?.fill();
+    timelapseEditor?.fill();
+    layoutEffectBars();
     const wrap = document.getElementById("inspector-speed");
     if (wrap) wrap.hidden = !isVideo;
     if (!isVideo || !clip) return;
@@ -6903,7 +9670,7 @@ import {
       (c) => state.selected && String(c.dataset.studioId) === String(state.selected.id)
     );
     if (!selected || selected.dataset.kind !== "video") return;
-    if (speed === playbackSpeed(selected)) return;
+    if (speed === playbackSpeed(selected) && !speedRampOf(selected)) return;
     const inEl = document.getElementById("inspector-speed-in");
     const outEl = document.getElementById("inspector-speed-out");
     const rangeIn = inEl ? Number(inEl.value) : 0;
@@ -6956,7 +9723,7 @@ import {
     if (sectionRepeats(hit.clip) > 1) return false;
     if (hit.clip.dataset.canPlay !== "1") return false;
     if (hit.clip.dataset.available !== "1") return false;
-    const sourceLocal = hit.localS * playbackSpeed(hit.clip);
+    const sourceLocal = storyToSource(hit.clip, hit.localS);
     const sourceDur = sourceDurationS(hit.clip);
     return sourceLocal > MIN_CUT_SEGMENT_S && sourceLocal < sourceDur - MIN_CUT_SEGMENT_S;
   }
@@ -6983,6 +9750,7 @@ import {
   }
 
   let clipMenuReturnFocus = null;
+  let suppressClipMenuClose = false;
 
   function hideClipMenu() {
     const menu = document.getElementById("studio-clip-menu");
@@ -7014,6 +9782,11 @@ import {
         clipMenuReturnFocus = null;
       }
     }
+    // Ignore the click that often follows contextmenu in WebView2/Chromium.
+    suppressClipMenuClose = true;
+    window.setTimeout(() => {
+      suppressClipMenuClose = false;
+    }, 400);
     menu.hidden = false;
     menu.style.left = `${x}px`;
     menu.style.top = `${y}px`;
@@ -7123,7 +9896,7 @@ import {
     const hit = resolveAt(state.projectTimeS);
     if (!canCutAtHit(hit)) return;
     const studioId = hit.clip.dataset.studioId;
-    const localS = hit.localS * playbackSpeed(hit.clip);
+    const localS = storyToSource(hit.clip, hit.localS);
     const playhead = state.projectTimeS;
     if (state.playing) pausePlayback();
     cutBtn.disabled = true;
@@ -7159,13 +9932,19 @@ import {
 
   function selectTransition(el) {
     if (reuseDraft) cancelReuseDraft();
+    controlBridge?.noteLocalChange();
+    clearTimedSelection();
     state.selected = { type: "transition", id: el.dataset.transitionAfter || "" };
     clips().forEach((c) => {
       c.classList.remove("is-selected");
       c.removeAttribute("aria-selected");
     });
-    grid.querySelectorAll(".studio-transition").forEach((t) => t.classList.toggle("is-selected", t === el));
+    grid
+      .querySelectorAll(".studio-transition")
+      .forEach((t) => t.classList.toggle("is-selected", t === el));
     layoutMusicSpans();
+    layoutEffectBars();
+    layoutClipAudio();
     showInspector("inspector-transition");
     const headingType = transitionLabels[el.dataset.transitionType || "cut"] || "Transition";
     setInspectorHeading(headingType);
@@ -7179,7 +9958,10 @@ import {
     }
     const select = document.getElementById("inspector-transition-type");
     const stored = el.dataset.storedType || el.dataset.transitionType || "cut";
-    if (select) select.value = stored === "cut" || stored === "fade_black" || stored === "crossfade" ? stored : "cut";
+    if (select) {
+      select.value =
+        stored === "cut" || stored === "fade_black" || isOverlapType(stored) ? stored : "cut";
+    }
     const durWrap = document.getElementById("inspector-transition-duration-wrap");
     const durInput = document.getElementById("inspector-transition-duration");
     const isCut = (select ? select.value : stored) === "cut";
@@ -7199,9 +9981,7 @@ import {
       } else if (!isCut) {
         const { after, before } = transitionNeighbors(el);
         const maxD =
-          after && before
-            ? Math.min(clipDuration(after), clipDuration(before)) - 0.1
-            : 0;
+          after && before ? Math.min(clipDuration(after), clipDuration(before)) - 0.1 : 0;
         if (!Number.isFinite(maxD) || maxD < 0.1) {
           hint.hidden = false;
           hint.textContent = msgTransitionNoRoom;
@@ -7230,10 +10010,21 @@ import {
     return msgMusicFailed;
   }
 
-  function selectMusic(trackId) {
+  function selectMusic(trackId, { focusInspector = false } = {}) {
     if (reuseDraft) cancelReuseDraft();
     const track = state.tracks.find((item) => String(item.id) === String(trackId));
     if (!track) return;
+    controlBridge?.noteLocalChange();
+    suppressTimelineClick = true;
+    window.setTimeout(() => {
+      suppressTimelineClick = false;
+    }, 0);
+    selectedEffectBar = null;
+    timedSelection = createTimedSelection({
+      kind: "music",
+      clipId: "",
+      id: String(track.id),
+    });
     state.selected = { type: "music", id: String(track.id) };
     updateRemoveEnabled();
     clips().forEach((c) => {
@@ -7241,9 +10032,13 @@ import {
       c.removeAttribute("aria-selected");
     });
     grid.querySelectorAll(".studio-transition").forEach((t) => t.classList.remove("is-selected"));
+    document
+      .querySelectorAll(".studio-clip-audio-bar.is-selected")
+      .forEach((node) => node.classList.remove("is-selected"));
     showInspector("inspector-music");
     setInspectorHeading(labelInspectorMusic);
     layoutMusicSpans();
+    layoutClipAudio();
     const panel = document.getElementById("inspector-music");
     if (!panel) return;
     const nameEl = panel.querySelector('[data-field="music-name"]');
@@ -7276,11 +10071,57 @@ import {
     const downBtn = document.getElementById("inspector-music-move-down");
     if (upBtn) upBtn.disabled = index <= 0;
     if (downBtn) downBtn.disabled = index < 0 || index >= state.tracks.length - 1;
+    panel.scrollIntoView({ block: "nearest" });
+    if (!focusInspector) return;
+    window.setTimeout(() => {
+      const focus = panel.querySelector(
+        "#inspector-music-volume, #inspector-music-start, #inspector-music-remove"
+      );
+      if (focus && typeof focus.focus === "function") focus.focus();
+    }, 0);
+  }
+
+  function showTimedMusicMenu(event, trackId, returnTarget) {
+    selectMusic(trackId, { focusInspector: false });
+    const removeItem = document.getElementById("studio-clip-menu-remove");
+    const mergeItem = document.getElementById("studio-clip-menu-merge");
+    const uncutItem = document.getElementById("studio-clip-menu-uncut");
+    const reuseItem = document.getElementById("studio-clip-menu-reuse");
+    const editItem = document.getElementById("studio-clip-menu-edit");
+    const rampRemoveItem = document.getElementById("studio-clip-menu-remove-ramp");
+    const effectRemoveItem = document.getElementById("studio-clip-menu-remove-effect");
+    if (removeItem) removeItem.hidden = true;
+    if (reuseItem) reuseItem.hidden = true;
+    if (mergeItem) mergeItem.hidden = true;
+    if (uncutItem) uncutItem.hidden = true;
+    if (rampRemoveItem) rampRemoveItem.hidden = true;
+    if (editItem) {
+      editItem.hidden = false;
+      editItem.dataset.studioId = "";
+      editItem.dataset.timedKind = "music";
+      editItem.dataset.timedId = String(trackId || "");
+    }
+    if (effectRemoveItem) {
+      effectRemoveItem.hidden = false;
+      effectRemoveItem.dataset.studioId = "";
+      effectRemoveItem.dataset.timedKind = "music";
+      effectRemoveItem.dataset.timedId = String(trackId || "");
+    }
+    setClipMenuReason("");
+    showClipMenu(
+      event.clientX,
+      event.clientY,
+      returnTarget ||
+        document.querySelector(
+          `.studio-music-select[data-music-id="${CSS.escape(String(trackId))}"]`
+        )
+    );
   }
 
   function renderMusic() {
     if (state.selected.type === "music" && !selectedMusicTrack()) {
       state.selected = { type: null, id: null };
+      clearTimedSelection();
       updateRemoveEnabled();
       showInspector("inspector-empty");
       document.getElementById("studio-music-track")?.classList.remove("is-selected");
@@ -7319,6 +10160,7 @@ import {
       const path = await pickMusicPath();
       if (!path) return;
       setSaveState(false);
+      const mutationRev = beginMusicPlaylistMutation();
       const saved = await fetch(`/api/studio/projects/${projectId}/music`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -7329,11 +10171,15 @@ import {
         showFlash(musicErrorDetail(savedBody));
         return;
       }
-      applyTracksPayload(savedBody);
-      if (reloadIfForwardLoop()) return;
-      const last = state.tracks[state.tracks.length - 1];
-      renderMusic();
-      if (last) selectMusic(last.id);
+      if (musicPlaylistMutationIsCurrent(mutationRev)) {
+        applyTracksPayload(savedBody);
+        if (reloadIfForwardLoop()) return;
+        const last = state.tracks[state.tracks.length - 1];
+        renderMusic();
+        if (last) selectMusic(last.id);
+      } else {
+        renderMusic();
+      }
       setSaveState(true);
       showFlash("");
     } catch (_) {
@@ -7345,27 +10191,32 @@ import {
     if (!projectId) return;
     const track = selectedMusicTrack();
     if (!track) return;
+    const trackId = track.id;
     try {
       const path = await pickMusicPath();
       if (!path) return;
       setSaveState(false);
-      const saved = await fetch(
-        `/api/studio/projects/${projectId}/music/${track.id}`,
-        {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json", Accept: "application/json" },
-          body: JSON.stringify({ path }),
-        }
-      );
+      const mutationRev = beginMusicPlaylistMutation();
+      const saved = await fetch(`/api/studio/projects/${projectId}/music/${trackId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ path }),
+      });
       const savedBody = await saved.json().catch(() => null);
       if (!saved.ok || !savedBody || !savedBody.ok) {
         showFlash(musicErrorDetail(savedBody));
         return;
       }
-      applyTracksPayload(savedBody);
-      if (reloadIfForwardLoop()) return;
-      renderMusic();
-      selectMusic(track.id);
+      if (musicPlaylistMutationIsCurrent(mutationRev)) {
+        applyTracksPayload(savedBody);
+        if (reloadIfForwardLoop()) return;
+        renderMusic();
+        if (selectedMusicTrack()?.id === trackId || state.selected?.type === "music") {
+          selectMusic(trackId);
+        }
+      } else {
+        renderMusic();
+      }
       setSaveState(true);
       showFlash("");
     } catch (_) {
@@ -7376,6 +10227,7 @@ import {
   async function patchMusicSettings() {
     const track = selectedMusicTrack();
     if (!projectId || !track) return;
+    const trackId = track.id;
     setSaveState(false);
     const payload = {
       volume: track.volume,
@@ -7383,8 +10235,9 @@ import {
       fade_out_s: track.fadeOut,
     };
     if (state.tracks.length === 1) payload.loop = !!track.loop;
+    const mutationRev = beginMusicPlaylistMutation();
     try {
-      const res = await fetch(`/api/studio/projects/${projectId}/music/${track.id}`, {
+      const res = await fetch(`/api/studio/projects/${projectId}/music/${trackId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify(payload),
@@ -7394,9 +10247,17 @@ import {
         showFlash(musicErrorDetail(data));
         return;
       }
-      applyTracksPayload(data);
-      renderMusic();
-      selectMusic(track.id);
+      if (musicPlaylistMutationIsCurrent(mutationRev)) {
+        applyTracksPayload(data);
+        renderMusic();
+        // Keep inspector on this track only when it is still the selection.
+        if (state.selected?.type === "music" && String(state.selected.id) === String(trackId)) {
+          selectMusic(trackId);
+        }
+      } else {
+        // Newer playlist mutation owns the list; keep local fields/selection.
+        renderMusic();
+      }
       setSaveState(true);
     } catch (_) {
       showFlash(msgMusicFailed);
@@ -7478,44 +10339,110 @@ import {
     handle.addEventListener("pointercancel", cancel);
   }
 
-  async function clearMusic() {
-    const track = selectedMusicTrack();
+  async function deleteMusicTrack(trackId) {
+    const id = String(trackId || "");
+    if (!id) return false;
     if (!projectId) {
-      state.tracks = [];
-      renderMusic();
-      showInspector("inspector-empty");
-      document.getElementById("studio-music-track")?.classList.remove("is-selected");
-      return;
+      state.tracks = applyDeletedMusicTrack(state.tracks, id);
+      musicRemovedIds.add(id);
+      return true;
     }
-    if (!track) return;
-    setSaveState(false);
+    // Duplicate in-flight/completed deletes must not hit the API again or
+    // revive the track via a second response path.
+    if (musicDeleteInFlight.has(id) || musicRemovedIds.has(id)) {
+      state.tracks = applyDeletedMusicTrack(state.tracks, id);
+      return true;
+    }
+    musicDeleteInFlight.add(id);
+    const mutationRev = beginMusicPlaylistMutation();
     try {
-      const res = await fetch(`/api/studio/projects/${projectId}/music/${track.id}`, {
+      const res = await fetch(`/api/studio/projects/${projectId}/music/${id}`, {
         method: "DELETE",
         headers: { Accept: "application/json" },
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) {
-        showFlash(musicErrorDetail(data));
-        return;
+        throw new Error(musicErrorDetail(data));
       }
-      applyTracksPayload(data);
-      if (reloadIfForwardLoop()) return;
+      musicRemovedIds.add(id);
+      const resolved = resolveMusicDeleteSuccess({
+        localRevision: musicPlaylistRevisionOf(musicPlaylistRevision),
+        mutationRevision: mutationRev,
+        currentTracks: state.tracks,
+        responseTracks: Array.isArray(data.tracks) ? data.tracks : [],
+        trackId: id,
+      });
+      if (resolved.mode === "full") {
+        applyTracksPayload(data);
+      } else {
+        // Keep newer local fields (e.g. B's volume) and drop only this id.
+        state.tracks = resolved.tracks;
+      }
+      return true;
+    } finally {
+      musicDeleteInFlight.delete(id);
+    }
+  }
+
+  async function removeTimedMusicSelection() {
+    if (!timedSelection || !isMusicTimedKind(timedSelection.kind)) return false;
+    const selection = timedSelection;
+    const track = state.tracks.find((item) => String(item.id) === String(selection.id));
+    if (!track) {
+      clearTimedSelection();
+      layoutMusicSpans();
+      return false;
+    }
+    hideClipMenu();
+    setSaveState(false);
+    const result = await persistTimedSelectionRemoval(selection, async () => {
+      await deleteMusicTrack(selection.id);
+    });
+    if (!result.ok) {
+      showFlash((result.error && result.error.message) || msgMusicFailed);
+      if (isActiveTimedSelection(timedSelection, selection)) {
+        selectMusic(selection.id, { focusInspector: false });
+      }
+      layoutMusicSpans();
+      return false;
+    }
+    if (reloadIfForwardLoop()) return true;
+    if (isActiveTimedSelection(timedSelection, selection)) {
+      clearTimedSelection();
       state.selected = { type: null, id: null };
       updateRemoveEnabled();
-      renderMusic();
       showInspector("inspector-empty");
       document.getElementById("studio-music-track")?.classList.remove("is-selected");
-      setSaveState(true);
-      showFlash("");
-    } catch (_) {
-      showFlash(msgMusicFailed);
     }
+    renderMusic();
+    setSaveState(true);
+    showFlash("");
+    return true;
+  }
+
+  async function clearMusic() {
+    const track = selectedMusicTrack();
+    if (!track) return;
+    if (
+      timedSelection &&
+      isMusicTimedKind(timedSelection.kind) &&
+      String(timedSelection.id) === String(track.id)
+    ) {
+      void removeTimedMusicSelection();
+      return;
+    }
+    timedSelection = createTimedSelection({
+      kind: "music",
+      clipId: "",
+      id: String(track.id),
+    });
+    void removeTimedMusicSelection();
   }
 
   async function moveSelectedMusic(delta) {
     const track = selectedMusicTrack();
     if (!projectId || !track) return;
+    const trackId = track.id;
     const ids = state.tracks.map((item) => item.id);
     const index = ids.indexOf(track.id);
     const next = index + delta;
@@ -7525,6 +10452,7 @@ import {
     swapped[index] = swapped[next];
     swapped[next] = tmp;
     setSaveState(false);
+    const mutationRev = beginMusicPlaylistMutation();
     try {
       const res = await fetch(`/api/studio/projects/${projectId}/music/reorder`, {
         method: "PUT",
@@ -7536,9 +10464,15 @@ import {
         showFlash(musicErrorDetail(data));
         return;
       }
-      applyTracksPayload(data);
-      renderMusic();
-      selectMusic(track.id);
+      if (musicPlaylistMutationIsCurrent(mutationRev)) {
+        applyTracksPayload(data);
+        renderMusic();
+        if (state.selected?.type === "music" && String(state.selected.id) === String(trackId)) {
+          selectMusic(trackId);
+        }
+      } else {
+        renderMusic();
+      }
       setSaveState(true);
     } catch (_) {
       showFlash(msgMusicFailed);
@@ -7555,6 +10489,7 @@ import {
       return;
     }
     setSaveState(false);
+    const mutationRev = beginMusicPlaylistMutation();
     try {
       const res = await fetch(`/api/studio/projects/${projectId}/music/reorder`, {
         method: "PUT",
@@ -7563,7 +10498,7 @@ import {
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || !data || !data.ok) {
-        if (previous) {
+        if (previous && musicPlaylistMutationIsCurrent(mutationRev)) {
           const byId = new Map(state.tracks.map((track) => [track.id, track]));
           state.tracks = previous.map((id) => byId.get(id)).filter(Boolean);
         }
@@ -7571,8 +10506,12 @@ import {
         layoutTimeline();
         return;
       }
-      applyTracksPayload(data);
-      renderMusic();
+      if (musicPlaylistMutationIsCurrent(mutationRev)) {
+        applyTracksPayload(data);
+        renderMusic();
+      } else {
+        renderMusic();
+      }
       setSaveState(true);
     } catch (_) {
       showFlash(msgMusicFailed);
@@ -7645,8 +10584,7 @@ import {
       if (resetBtn) resetBtn.disabled = data.photo_duration_s == null;
       const input = document.getElementById("inspector-photo-duration");
       if (input) {
-        const shown =
-          data.photo_duration_s == null ? defaultPhotoDuration : data.photo_duration_s;
+        const shown = data.photo_duration_s == null ? defaultPhotoDuration : data.photo_duration_s;
         input.value = Number(shown).toFixed(1);
       }
       if (reloadIfForwardLoop()) return;
@@ -7734,7 +10672,12 @@ import {
 
   function forwardLoopError(detail) {
     const known = forwardLoopHint(detail);
-    if (known !== msgForwardLoopHint || detail === "active" || detail === "ready" || detail === "off") {
+    if (
+      known !== msgForwardLoopHint ||
+      detail === "active" ||
+      detail === "ready" ||
+      detail === "off"
+    ) {
       if (
         detail === "unknown_duration" ||
         detail === "unavailable" ||
@@ -7975,9 +10918,7 @@ import {
       if (document.activeElement !== inEl) inEl.value = sourceInS(clip).toFixed(2);
       if (document.activeElement !== outEl) outEl.value = sourceOutS(clip).toFixed(2);
       if (document.activeElement !== repeatEl) repeatEl.value = String(sectionRepeats(clip));
-      const durationLine = document.querySelector(
-        "#inspector-clip [data-field='duration-line']"
-      );
+      const durationLine = document.querySelector("#inspector-clip [data-field='duration-line']");
       const dur = clipDuration(clip);
       if (durationLine) {
         durationLine.textContent = dur > 0 ? `${labelInStory}: ${dur.toFixed(1)} s` : "—";
@@ -8046,7 +10987,12 @@ import {
   function previewEdgeDuration(clip, inS, outS) {
     const speed = playbackSpeed(clip);
     const span = Math.max(0, outS - inS);
-    const cycle = speed > 0 ? span / speed : span;
+    const ramp = speedRampOf(clip);
+    const cycle = ramp
+      ? rampTime(ramp, outS) - rampTime(ramp, inS)
+      : speed > 0
+        ? span / speed
+        : span;
     const reps = storedSectionRepeats(clip);
     let duration = cycle * reps;
     const overlap = loopOverlapS(clip);
@@ -8112,9 +11058,7 @@ import {
 
   function showEdgeReadout(edge, value, clientX, clientY) {
     const name =
-      edge === "in"
-        ? root.dataset.sourceIn || "Source in"
-        : root.dataset.sourceOut || "Source out";
+      edge === "in" ? root.dataset.sourceIn || "Source in" : root.dataset.sourceOut || "Source out";
     edgeReadout.textContent = `${name} ${Number(value).toFixed(2)} s`;
     edgeReadout.hidden = false;
     edgeReadout.style.left = `${clientX + 12}px`;
@@ -8124,7 +11068,7 @@ import {
   function onEdgePointerMove(event) {
     if (!edgeDrag || event.pointerId !== edgeDrag.pointerId) return;
     const deltaStory = (event.clientX - edgeDrag.originX) / edgeDrag.pps;
-    const next = edgeSourceAfterDrag(
+    let next = edgeSourceAfterDrag(
       edgeDrag.edge,
       edgeDrag.startIn,
       edgeDrag.startOut,
@@ -8133,6 +11077,19 @@ import {
       edgeDrag.repeats,
       edgeDrag.catalog
     );
+    const ramp = speedRampOf(edgeDrag.clip);
+    if (ramp) {
+      // Absolute primitive + dedicated inverse; do not pass absolute time as a
+      // relative rampSource(story, start=0) argument.
+      next = edgeSourceAfterRampDrag(ramp, {
+        edge: edgeDrag.edge,
+        sourceIn: edgeDrag.startIn,
+        sourceOut: edgeDrag.startOut,
+        deltaStory,
+        repeats: edgeDrag.repeats,
+        catalog: edgeDrag.catalog,
+      });
+    }
     edgeDrag.currentIn = next.inS;
     edgeDrag.currentOut = next.outS;
     paintEdgePreview(edgeDrag.clip, next.inS, next.outS);
@@ -8338,7 +11295,8 @@ import {
     });
     setReusePieceHidden("inspector-section-repeats", on);
     const repeats = document.getElementById("inspector-section-repeats");
-    const repeatsHint = repeats && repeats.closest("label") && repeats.closest("label").nextElementSibling;
+    const repeatsHint =
+      repeats && repeats.closest("label") && repeats.closest("label").nextElementSibling;
     if (repeatsHint && repeatsHint.classList.contains("hint")) repeatsHint.hidden = on;
     setReusePieceHidden("inspector-forward-loop", on);
     const loopHint = document.getElementById("inspector-forward-loop-hint");
@@ -8402,8 +11360,7 @@ import {
     if (whole) {
       whole.hidden = !reuseDraft.whole;
       whole.textContent =
-        root.dataset.reuseWhole ||
-        "Add will use the whole recording unless the range is narrowed.";
+        root.dataset.reuseWhole || "Add will use the whole recording unless the range is narrowed.";
     }
     const add = document.getElementById("inspector-reuse-add");
     if (add) add.disabled = reuseDraft.outS - reuseDraft.inS < MIN_CUT_SEGMENT_S;
@@ -8454,17 +11411,20 @@ import {
   }
   function seekCatalog(seconds) {
     if (!previewVideo || !reuseDraft) return;
+    const draft = reuseDraft;
     const src = reusePreviewSrc();
     if (!src) return;
+    const token = ++syncToken;
     const catalog = reuseDraft.catalog;
     const apply = () => {
-      if (!reuseDraft) return;
+      if (reuseDraft !== draft || token !== syncToken) return;
       let max = catalog;
       const known = Number(previewVideo.duration);
       if (Number.isFinite(known) && known > 0) max = Math.min(max, known);
       const target = Math.max(0, Math.min(Number(seconds) || 0, max));
       try {
         previewVideo.hidden = false;
+        revealPreviewMedia(previewVideo);
         if (previewImage) previewImage.hidden = true;
         if (previewPlaceholder) previewPlaceholder.hidden = true;
         previewVideo.playbackRate = 1;
@@ -8499,9 +11459,11 @@ import {
   }
   function cancelReuseDraft() {
     if (!reuseDraft) return;
-    const clip = reuseDraft.clip;
+    const previous = reuseDraft.previousSelection;
     const time = state.projectTimeS;
     reuseDraft = null;
+    syncToken += 1;
+    controlBridge?.noteLocalChange();
     suppressVideoClock = false;
     if (previewVideo) {
       try {
@@ -8519,7 +11481,23 @@ import {
       if (timing) timing.hidden = true;
       if (previewPlaceholder) previewPlaceholder.hidden = false;
     }
-    if (clip && clip.isConnected) selectClip(clip.dataset.studioId, { movePlayhead: false });
+    if (previous.type === "clip" && findClip(grid, previous.id)) {
+      selectClip(previous.id, { movePlayhead: false });
+    } else if (previous.type === "transition") {
+      const transition = [...grid.querySelectorAll(".studio-transition")].find(
+        (el) => el.dataset.transitionAfter === previous.id
+      );
+      if (transition) selectTransition(transition);
+      else showInspector("inspector-empty");
+    } else if (
+      previous.type === "music" &&
+      state.tracks.some((track) => String(track.id) === previous.id)
+    ) {
+      selectMusic(previous.id);
+    } else {
+      showInspector("inspector-empty");
+    }
+    updateRemoveEnabled();
     setProjectTime(time);
   }
   function ensureOriginalRow(clip) {
@@ -8582,17 +11560,31 @@ import {
     li.appendChild(button);
     box.querySelector("ul").appendChild(li);
   }
-  function openOriginalDraft(row) {
-    if (!row || row.dataset.canPlay !== "1") return;
+  function beginReuseDraft(draft) {
+    const previousSelection = reuseDraft ? reuseDraft.previousSelection : { ...state.selected };
+    reuseDraft = { ...draft, previousSelection };
+    syncToken += 1;
+    controlBridge?.noteLocalChange();
+    state.selected = { type: null, id: null };
+    state.activeStudioId = null;
     clips().forEach((c) => {
       c.classList.remove("is-selected");
       c.removeAttribute("aria-selected");
     });
+    grid.querySelectorAll(".studio-transition").forEach((el) => el.classList.remove("is-selected"));
+    layoutMusicSpans();
+    markActiveClips(null, null);
+    updateRemoveEnabled();
+    hideOverlayLayers();
+    hideTitlecard();
+    clearLutPreviewStill();
+  }
+  function openOriginalDraft(row) {
+    if (!row || row.dataset.canPlay !== "1") return;
     const catalog = Number(row.dataset.mediaDuration);
     if (!Number.isFinite(catalog) || catalog <= 0) return;
     pausePlayback();
-    clearLutPreviewStill();
-    reuseDraft = {
+    beginReuseDraft({
       clip: null,
       mediaId: row.dataset.originalMediaId || "",
       filename: row.dataset.filename || "",
@@ -8604,7 +11596,7 @@ import {
       outS: catalog,
       whole: true,
       beforeId: null,
-    };
+    });
     suppressVideoClock = true;
     paintReuseDraft();
     seekCatalog(0);
@@ -8617,9 +11609,8 @@ import {
     if (clip.dataset.available !== "1" || clip.dataset.canPlay !== "1") return;
     hideClipMenu();
     pausePlayback();
-    clearLutPreviewStill();
     const range = defaultReuseRange(clip, catalog);
-    reuseDraft = {
+    beginReuseDraft({
       clip,
       mediaId: clip.dataset.mediaId || "",
       filename: clip.dataset.filename || "",
@@ -8630,7 +11621,7 @@ import {
       inS: range.inS,
       outS: range.outS,
       whole: range.whole,
-    };
+    });
     suppressVideoClock = true;
     paintReuseDraft();
     seekCatalog(range.inS);
@@ -8680,11 +11671,15 @@ import {
     const mergeItem = document.getElementById("studio-clip-menu-merge");
     const uncutItem = document.getElementById("studio-clip-menu-uncut");
     const reuseItem = document.getElementById("studio-clip-menu-reuse");
+    const editItem = document.getElementById("studio-clip-menu-edit");
+    const rampRemoveItem = document.getElementById("studio-clip-menu-remove-ramp");
+    const effectRemoveItem = document.getElementById("studio-clip-menu-remove-effect");
     const clipEl =
-      mode === "clip"
-        ? (anchor.closest && anchor.closest(".studio-clip")) || anchor
-        : null;
+      mode === "clip" ? (anchor.closest && anchor.closest(".studio-clip")) || anchor : null;
     const reuse = mode === "clip" ? reuseMenuState(clipEl) : { show: false, reason: "" };
+    if (editItem) editItem.hidden = true;
+    if (rampRemoveItem) rampRemoveItem.hidden = true;
+    if (effectRemoveItem) effectRemoveItem.hidden = true;
     if (removeItem) removeItem.hidden = mode !== "clip";
     if (reuseItem) {
       reuseItem.hidden = !reuse.show;
@@ -8703,8 +11698,7 @@ import {
       uncutItem.dataset.studioId = mergeId || "";
     }
     setClipMenuReason(reuse.reason || "");
-    const opener =
-      (anchor.querySelector && anchor.querySelector("[data-select-clip]")) || anchor;
+    const opener = (anchor.querySelector && anchor.querySelector("[data-select-clip]")) || anchor;
     showClipMenu(event.clientX, event.clientY, opener);
     const action = mode === "boundary" ? uncutItem : mergeItem;
     if (action && !action.hidden && mergeId) refreshMergeItem(action, mergeId);
@@ -8717,15 +11711,10 @@ import {
       const previous = clip.previousElementSibling;
       const hasPrevious = Boolean(
         previous &&
-          (previous.classList.contains("studio-clip") ||
-            previous.classList.contains("studio-transition"))
+        (previous.classList.contains("studio-clip") ||
+          previous.classList.contains("studio-transition"))
       );
-      showStoryContextMenu(
-        event,
-        clip,
-        "clip",
-        hasPrevious ? clip.dataset.studioId : ""
-      );
+      showStoryContextMenu(event, clip, "clip", hasPrevious ? clip.dataset.studioId : "");
       return;
     }
     const transition = event.target.closest && event.target.closest(".studio-transition");
@@ -8736,6 +11725,42 @@ import {
   });
   document.getElementById("studio-clip-menu-remove")?.addEventListener("click", () => {
     removeSelectedStoryClip();
+  });
+  document.getElementById("studio-clip-menu-edit")?.addEventListener("click", () => {
+    const button = document.getElementById("studio-clip-menu-edit");
+    const kind = button?.dataset.timedKind || "ramp";
+    const id = button?.dataset.timedId || "";
+    hideClipMenu();
+    if (kind === "music") {
+      selectMusic(id, { focusInspector: true });
+      return;
+    }
+    const clip = clips().find(
+      (item) => String(item.dataset.studioId) === String(button?.dataset.studioId || "")
+    );
+    if (!clip) return;
+    if (kind === "audio") selectTimedClipAudio(clip, { focusInspector: true, relayout: true });
+    else if (kind === "ramp")
+      selectTimedRamp(clip, { focusInspector: true, source: "edit", regionId: id });
+    else if (kind === "overlay")
+      selectTimedOverlay(clip, id, { focusInspector: true, relayout: true });
+    else selectTimedEffectBar(clip, kind, id, { focusInspector: true, relayout: true });
+  });
+  document.getElementById("studio-clip-menu-remove-ramp")?.addEventListener("click", () => {
+    hideClipMenu();
+    void removeTimedRampSelection("all");
+  });
+  document.getElementById("studio-clip-menu-remove-effect")?.addEventListener("click", () => {
+    hideClipMenu();
+    if (timedSelection && isMusicTimedKind(timedSelection.kind)) {
+      void removeTimedMusicSelection();
+      return;
+    }
+    if (timedSelection && isOverlayTimedKind(timedSelection.kind)) {
+      void removeTimedOverlaySelection();
+      return;
+    }
+    void removeTimedEffectBarSelection();
   });
   document.getElementById("studio-clip-menu-merge")?.addEventListener("click", () => {
     const button = document.getElementById("studio-clip-menu-merge");
@@ -8802,6 +11827,7 @@ import {
     items[next].focus();
   });
   document.addEventListener("click", (event) => {
+    if (suppressClipMenuClose) return;
     const menu = document.getElementById("studio-clip-menu");
     if (menu && menu.contains(event.target)) return;
     hideClipMenu();
@@ -8809,21 +11835,17 @@ import {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") hideClipMenu();
     if (event.key === "Escape" && reuseDraft) cancelReuseDraft();
-    if (event.key !== "Delete") return;
-    if (reuseDraft) return;
-    if (event.ctrlKey || event.altKey || event.metaKey) return;
-    if (isTextEditingTarget(document.activeElement)) return;
-    if (deleteSelectedEffectBar()) {
-      event.preventDefault();
-      return;
-    }
-    if (privacyMaskDeleteActive()) return;
-    if (!storyClipDeleteContext(document.activeElement)) return;
-    if (!selectedStoryClip()) return;
-    event.preventDefault();
-    removeSelectedStoryClip();
+    if (event.key !== "Delete" && event.key !== "Backspace") return;
+    dispatchDeleteShortcut(event);
   });
-  window.addEventListener("scroll", hideClipMenu, true);
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (suppressClipMenuClose) return;
+      hideClipMenu();
+    },
+    true
+  );
 
   document.addEventListener("keydown", (event) => {
     if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
@@ -8874,11 +11896,16 @@ import {
         return;
       }
       if (action === "fullscreen" && previewFrame) {
-        if (!document.fullscreenElement) {
-          previewFrame.requestFullscreen?.().catch(() => {});
-        } else {
+        if (document.fullscreenElement) {
           document.exitFullscreen?.().catch(() => {});
+          return;
         }
+        const hit = resolveAt(state.projectTimeS);
+        if (liveLutBlocksFullscreen(hit && hit.clip ? hit.clip : null)) {
+          syncFullscreenControl();
+          return;
+        }
+        previewFrame.requestFullscreen?.().catch(() => {});
         return;
       }
       if (reuseDraft) return;
@@ -8935,10 +11962,64 @@ import {
   }
 
   createExportUi({ projectId });
+  photoStillExport = createPhotoStillExportUi({
+    getSelectedClip: () => {
+      if (!state.selected || state.selected.type !== "clip") return null;
+      return findClip(grid, state.selected.id);
+    },
+    getClips: () => clips(),
+  });
+  editingContext = createEditingContextController({
+    root,
+    projectId,
+    getClips: () =>
+      clips().map((clip) => ({
+        kind: clipKind(clip),
+      })),
+    onChange: (context) => {
+      const selectedClip =
+        state.selected && state.selected.type === "clip"
+          ? findClip(grid, state.selected.id)
+          : null;
+      if (context === CONTEXT_PHOTO && selectedClip && clipKind(selectedClip) === "photo") {
+        setInspectorTab("image");
+        showInspector("inspector-clip");
+        const managed = document.getElementById("inspector-managed-color");
+        if (managed) managed.open = true;
+      }
+      photoStillExport.sync();
+      layoutTimeline();
+    },
+  });
 
   document.getElementById("studio-music-add")?.addEventListener("click", (event) => {
     event.stopPropagation();
     addMusicTrack();
+  });
+  document.getElementById("studio-sfx-add")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    addSfxClip();
+  });
+  const bindSfxField = (id, readValue) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const commit = () => {
+      const value = readValue(el);
+      if (value == null) return;
+      patchSelectedSfx(value);
+    };
+    el.addEventListener("change", commit);
+  };
+  bindSfxField("inspector-sfx-start", (el) => ({ start_s: Number(el.value) }));
+  bindSfxField("inspector-sfx-source-in", (el) => ({ source_in_s: Number(el.value) }));
+  bindSfxField("inspector-sfx-source-out", (el) => ({ source_out_s: Number(el.value) }));
+  bindSfxField("inspector-sfx-fade-in", (el) => ({ fade_in_s: Number(el.value) }));
+  bindSfxField("inspector-sfx-fade-out", (el) => ({ fade_out_s: Number(el.value) }));
+  document.getElementById("inspector-sfx-volume")?.addEventListener("change", (event) => {
+    patchSelectedSfx({ volume: Number(event.currentTarget.value) / 100 });
+  });
+  document.getElementById("inspector-sfx-remove")?.addEventListener("click", () => {
+    removeSelectedSfx();
   });
   const musicClipsEl = document.getElementById("studio-music-clips");
   musicClipsEl?.addEventListener("click", (event) => {
@@ -8946,11 +12027,18 @@ import {
     const card = event.target.closest(".studio-music-select");
     if (!card) return;
     event.stopPropagation();
-    selectMusic(card.dataset.musicId);
+    selectMusic(card.dataset.musicId, { focusInspector: false });
+  });
+  musicClipsEl?.addEventListener("contextmenu", (event) => {
+    if (event.target.closest(".studio-drag-handle, .studio-music-start-handle")) return;
+    const card = event.target.closest(".studio-music-select");
+    if (!card || !card.dataset.musicId) return;
+    event.preventDefault();
+    event.stopPropagation();
+    showTimedMusicMenu(event, card.dataset.musicId, card);
   });
   musicClipsEl?.addEventListener("pointerdown", (event) => {
-    const handle =
-      event.target.closest && event.target.closest(".studio-music-start-handle");
+    const handle = event.target.closest && event.target.closest(".studio-music-start-handle");
     if (handle) beginMusicStartDrag(event, handle);
   });
   musicClipsEl?.addEventListener("dragstart", (event) => {
@@ -9042,6 +12130,72 @@ import {
   document.getElementById("studio-add-title-card")?.addEventListener("click", addTitleCard);
   document.getElementById("studio-add-title-card-empty")?.addEventListener("click", addTitleCard);
 
+  collageEditor = createCollageEditor({
+    root,
+    getSelectedClip: () => {
+      if (!state.selected || state.selected.type !== "clip") return null;
+      return findClip(grid, state.selected.id);
+    },
+    onSelectClip: (id) => selectClip(id, { movePlayhead: false }),
+    onLeafSelected: (clip, _leaf, media) => {
+      if (!clip) return;
+      showInspector("inspector-collage", { also: ["inspector-clip"] });
+      const imagePanel = document.getElementById("inspector-image-panel");
+      if (imagePanel && media) imagePanel.hidden = false;
+      const grade = media && media.grade && typeof media.grade === "object" ? media.grade : {};
+      const image =
+        grade.image && typeof grade.image === "object" ? grade.image : neutralImageAdjust();
+      const hsl =
+        grade.hsl && typeof grade.hsl === "object"
+          ? { ranges: grade.hsl.ranges || grade.hsl }
+          : neutralHslAdjust();
+      const look =
+        grade.color_look && typeof grade.color_look === "object"
+          ? grade.color_look
+          : grade.color && typeof grade.color === "object"
+            ? grade.color
+            : neutralColorLook();
+      const wheels =
+        grade.color_wheels && typeof grade.color_wheels === "object"
+          ? grade.color_wheels
+          : neutralColorWheels();
+      const lookId =
+        grade.look && typeof grade.look === "object" && typeof grade.look.id === "string"
+          ? String(grade.look.id || "").trim().toLowerCase()
+          : "";
+      // Per-leaf Quick Look label must follow the selected cell, not the previous one.
+      clip.dataset.quickLook = lookId;
+      writeImageAdjust(clip, image, true);
+      writeHsl(clip, hsl.ranges ? hsl : { ranges: hsl }, true);
+      writeColorLook(clip, look);
+      writeColorWheels(clip, wheels, true);
+      fillImageAdjust(clip);
+      fillHsl(clip);
+      fillColorLook(clip);
+      fillColorWheels(clip);
+      syncLeafGradeUnsupportedChrome(Boolean(media), clip);
+    },
+    showInspector,
+    showFlash: showRootFlash,
+    isPlaying: () => Boolean(state.playing),
+    getCollageLocalS: () => {
+      const hit = resolveAt(state.projectTimeS);
+      if (hit && hit.clip && hit.clip.dataset.kind === "collage") {
+        return hit.localS || 0;
+      }
+      return 0;
+    },
+    onSpecApplied: (clip) => {
+      layoutTimeline();
+      updatePlayheadChrome();
+      // Framing saves already paint live thumbs; rebuilding the stage here flickers.
+      if (clip?.dataset?.kind === "collage" && collageEditor?.isFramingQuiet?.()) {
+        return;
+      }
+      syncPreviewMedia({ seek: true });
+    },
+  });
+
   async function persistTitlecard() {
     if (!state.selected || state.selected.type !== "clip") return;
     const clip = findClip(grid, state.selected.id);
@@ -9092,7 +12246,8 @@ import {
       }
       if (body.summary && body.summary.estimated_total_s != null) {
         root.dataset.totalS = String(body.summary.estimated_total_s);
-        root.dataset.totalLabel = body.summary.estimated_total_label || formatTime(body.summary.estimated_total_s);
+        root.dataset.totalLabel =
+          body.summary.estimated_total_label || formatTime(body.summary.estimated_total_s);
       }
       if (reloadIfForwardLoop()) return;
       syncPreviewMedia();
@@ -9107,7 +12262,9 @@ import {
   ["inspector-titlecard-title", "inspector-titlecard-subtitle"].forEach((id) => {
     document.getElementById(id)?.addEventListener("change", persistTitlecard);
   });
-  document.getElementById("inspector-titlecard-duration")?.addEventListener("change", persistTitlecard);
+  document
+    .getElementById("inspector-titlecard-duration")
+    ?.addEventListener("change", persistTitlecard);
   document.querySelectorAll('input[name="inspector-titlecard-bg"]').forEach((el) => {
     el.addEventListener("change", persistTitlecard);
   });
@@ -9142,14 +12299,13 @@ import {
       const clip = clips().find((c) => String(c.dataset.studioId) === String(state.selected.id));
       if (clip) {
         clip.dataset.transitionType = body.type || payload.type;
-        clip.dataset.transitionDuration =
-          body.duration_s == null ? "" : String(body.duration_s);
+        clip.dataset.transitionDuration = body.duration_s == null ? "" : String(body.duration_s);
         clip.dataset.appliedType = body.applied_type || "cut";
         clip.dataset.appliedDuration = String(body.applied_duration_s || 0);
         clip.dataset.fallbackCut = body.fallback_cut ? "1" : "0";
         const flex =
           clipDuration(clip) -
-          ((body.applied_type === "crossfade" ? Number(body.applied_duration_s) : 0) || 0);
+          ((isOverlapType(body.applied_type) ? Number(body.applied_duration_s) : 0) || 0);
         clip.style.setProperty("--clip-flex", String(Math.max(0, flex).toFixed(4)));
       }
       const chip = grid.querySelector(
@@ -9157,8 +12313,7 @@ import {
       );
       if (chip) {
         chip.dataset.storedType = body.type || payload.type;
-        chip.dataset.storedDuration =
-          body.duration_s == null ? "" : String(body.duration_s);
+        chip.dataset.storedDuration = body.duration_s == null ? "" : String(body.duration_s);
         chip.dataset.appliedType = body.applied_type || "cut";
         chip.dataset.appliedDuration = String(body.applied_duration_s || 0);
         chip.dataset.fallbackCut = body.fallback_cut ? "1" : "0";
@@ -9169,7 +12324,8 @@ import {
       }
       if (body.summary && body.summary.estimated_total_s != null) {
         root.dataset.totalS = String(body.summary.estimated_total_s);
-        root.dataset.totalLabel = body.summary.estimated_total_label || formatTime(body.summary.estimated_total_s);
+        root.dataset.totalLabel =
+          body.summary.estimated_total_label || formatTime(body.summary.estimated_total_s);
       }
       if (reloadIfForwardLoop()) return;
       layoutTimeline();
@@ -9189,6 +12345,7 @@ import {
       clearQuickLookLabel(clip);
       writeImageAdjust(clip, imageAdjustFromControls());
       applyPreviewGrades(resolveAt(state.projectTimeS));
+      updateColorGradeSummary(clip);
       setSaveState(false);
     });
     input.addEventListener("change", () => {
@@ -9196,24 +12353,182 @@ import {
       if (!clip) return;
       clearQuickLookLabel(clip);
       writeImageAdjust(clip, imageAdjustFromControls());
+      updateColorGradeSummary(clip);
       queueImageAdjustSave(clip);
     });
   });
 
-  document.getElementById("inspector-quick-look")?.addEventListener("change", async (event) => {
+  async function applyQuickLookFromUi(lookId) {
     const clip = selectedAdjustableClip();
     if (!clip) return;
+    // Collage leaves use the same Quick Look path with leaf_id (#469).
+    const studioId = String(clip.dataset.studioId);
+    const lookSelect = document.getElementById("inspector-quick-look");
+    if (lookSelect) lookSelect.value = lookId || "";
+    if (
+      shouldRefreshColorInspector({
+        clipId: studioId,
+        selectedId: studioId,
+        requestCurrent: true,
+      })
+    ) {
+      syncQuickLookChips(lookId || "");
+    }
     try {
-      await applyQuickLook(clip, event.target.value || "");
+      const result = await applyQuickLook(clip, lookId || "");
+      if (result && result.superseded) return;
     } catch (err) {
       showFlash((err && err.message) || msgLookFailed);
-      fillImageAdjust(clip);
+      const selected = selectedAdjustableClip();
+      if (
+        shouldRefreshColorInspector({
+          clipId: studioId,
+          selectedId: selected && selected.dataset.studioId,
+          requestCurrent: true,
+        })
+      ) {
+        fillImageAdjust(clip);
+      }
     }
+  }
+
+  document.getElementById("inspector-quick-look")?.addEventListener("change", async (event) => {
+    await applyQuickLookFromUi(event.target.value || "");
   });
 
-  document.getElementById("inspector-look-compare")?.addEventListener("change", (event) => {
-    compareBeforeAfter = Boolean(event.target.checked);
-    applyPreviewGrades(resolveAt(state.projectTimeS));
+  document.querySelectorAll("[data-quick-look-chip]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const lookId = button.dataset.quickLookChip || "";
+      const clip = selectedAdjustableClip();
+      if (!clip) return;
+      const current = clip.dataset.quickLook || "";
+      await applyQuickLookFromUi(current === lookId ? "" : lookId);
+    });
+  });
+
+  const scopesRoot = document.getElementById("inspector-image-section-scopes");
+  // Panel identity must match the #366 controller view (managed revision +
+  // seek token). A dataset-only digest rejects every live managed frame.
+  colorScopes = createColorScopesPanel({
+    root: scopesRoot,
+    getView: currentScopeView,
+    messages: {
+      fixtureDisclosure: scopesRoot?.dataset.scopeFixtureDisclosure,
+      unavailableDisclosure: scopesRoot?.dataset.scopeUnavailableDisclosure,
+      liveDisclosure: scopesRoot?.dataset.scopeLiveDisclosure,
+      waiting: scopesRoot?.dataset.scopeWaiting,
+      droppedFrames: scopesRoot?.dataset.scopeDropped,
+      sourceFixture: scopesRoot?.dataset.scopeSourceFixture,
+      sourceLive: scopesRoot?.dataset.scopeSourceLive,
+      sourceComposite: scopesRoot?.dataset.scopeSourceComposite,
+      sourceDownsampled: scopesRoot?.dataset.scopeSourceDownsampled,
+    },
+  });
+  // #366/#362: managed-sdr preview-frame (#359) publishes tagged ScopeFrameV1.
+  // Display blit / CSS / untagged WebGL remain refused.
+  colorScopeTap = createScopeTapController({
+    panel: colorScopes,
+    getView: currentScopeView,
+    getCapability: currentScopeTapCapability,
+  });
+  colorScopePreviewProducer = createManagedPreviewScopeProducer({
+    getView: currentScopeView,
+    getSourceTimeS: currentScopeSourceTimeS,
+    isPlaying: () => Boolean(state.playing),
+    tryPublish: (frame) => colorScopeTap?.tryPublish(frame),
+    decodeJpegToRgba: decodeJpegBytesToRgba,
+    fetchPreviewJpeg: async (studioId, sourceTimeS, meta = {}) => {
+      const quant = quantizePreviewTime(sourceTimeS);
+      const storyQuant = quantizePreviewTime(
+        meta.storyTimeS != null ? meta.storyTimeS : state.projectTimeS
+      );
+      const revision = meta.gradeRevision != null ? String(meta.gradeRevision) : "";
+      const url = buildPreviewFrameUrl(studioId, {
+        t_s: quant,
+        story_s: storyQuant,
+        detail: 0,
+        expectedRevision: revision || null,
+      });
+      const res = await fetch(url, {
+        headers: { Accept: "image/jpeg" },
+        signal: meta.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`preview-frame ${res.status}`);
+      }
+      const bytes = await res.arrayBuffer();
+      const headerRevision = res.headers.get("X-Orga-Grade-Revision");
+      const headerTime = res.headers.get("X-Orga-Preview-Time-S");
+      return {
+        bytes,
+        gradeRevision: headerRevision != null && headerRevision !== "" ? headerRevision : revision,
+        sourceTimeS: headerTime != null && headerTime !== "" ? Number(headerTime) : quant,
+        storyTimeS: storyQuant,
+      };
+    },
+  });
+  syncColorScopesView();
+  void colorScopeTap.probe();
+  // CDP/WebView2 E2E inspects live scope metrics without inventing a second renderer.
+  window.__orgaColorScopes = {
+    getState: () => colorScopes?.getState?.() || null,
+    getMetrics: () => colorScopes?.getMetrics?.() || null,
+    getMeasurements: () => colorScopes?.getMeasurements?.() || null,
+    refresh: (reason = "e2e") => refreshColorScopesTap(reason),
+    probe: () => colorScopeTap?.probe?.() || null,
+    destroyProducer: () => colorScopePreviewProducer?.destroy?.(),
+    invalidateProducer: () => colorScopePreviewProducer?.invalidate?.(),
+  };
+  window.__orgaScopePreviewProducer = colorScopePreviewProducer;
+
+  colorComparison = createColorCompare({
+    button: document.getElementById("inspector-look-compare"),
+    status: document.getElementById("studio-color-compare-status"),
+    getTarget: () => {
+      const clip = selectedAdjustableClip();
+      if (!clip || reuseDraft || state.playing || clip.dataset.available !== "1") return null;
+      if (
+        [
+          "imagePreviewDirty",
+          "rampPreviewDirty",
+          "hslPreviewDirty",
+          "colorWheelsPreviewDirty",
+        ].some((key) => clip.dataset[key] === "1")
+      )
+        return null;
+      const hit = resolveAt(state.projectTimeS);
+      const local =
+        hit?.clip === clip ? hit.localS : hit?.overlapClip === clip ? hit.overlapLocalS : null;
+      if (!Number.isFinite(local)) return null;
+      // Repeated/slow video sections use the same source-time mapping as stills.
+      const point = sectionPoint(clip, local);
+      // Two copies of one source can have different offsets inside a loop join.
+      // A single comparison still cannot represent both; retain the normal join.
+      if (point.blending) return null;
+      const offset = quantizePreviewTime(lutStillSourceOffset(clip, point.offset));
+      const storyQuant = quantizePreviewTime(state.projectTimeS);
+      const id = String(clip.dataset.studioId);
+      return {
+        id,
+        key: JSON.stringify([projectId, id, offset, storyQuant, clip.dataset]),
+        url: buildPreviewFrameUrl(id, {
+          t_s: offset,
+          story_s: storyQuant,
+          before: true,
+        }),
+      };
+    },
+    whenIdle: () =>
+      Promise.all([colorSaveChain, imageSaveChain, hslSaveChain, colorWheelsSaveChain]),
+    onChange: () => {
+      drawPrivacyMasks();
+      schedulePreviewBlit();
+    },
+    messages: {
+      loading: root.dataset.compareLoading,
+      before: root.dataset.compareBefore,
+      failed: root.dataset.compareFailed,
+    },
   });
 
   detailControls.bind();
@@ -9248,6 +12563,11 @@ import {
     drawPrivacyMasks();
     drawFlightMap(resolveAt(state.projectTimeS));
   });
+  document.addEventListener("fullscreenchange", () => {
+    drawPrivacyMasks();
+    drawFlightMap(resolveAt(state.projectTimeS));
+    syncFullscreenControl();
+  });
   previewImage?.addEventListener("load", () => drawPrivacyMasks());
   previewVideo?.addEventListener("seeked", () => drawPrivacyMasks());
   previewVideo?.addEventListener("loadeddata", () => drawPrivacyMasks());
@@ -9261,21 +12581,19 @@ import {
     queueImageAdjustSave(clip);
   });
 
-  HSL_FIELDS.forEach(([, inputId]) => {
+  HSL_FIELDS.forEach(([key, inputId, numberId]) => {
     const input = document.getElementById(inputId);
-    if (!input) return;
-    input.addEventListener("input", () => {
-      const clip = selectedAdjustableClip();
-      if (!clip) return;
-      writeHsl(clip, hslRangeFromControls(clip));
-      applyPreviewGrades(resolveAt(state.projectTimeS));
-      setSaveState(false);
-    });
-    input.addEventListener("change", () => {
-      const clip = selectedAdjustableClip();
-      if (!clip) return;
-      writeHsl(clip, hslRangeFromControls(clip));
-      queueHslSave(clip);
+    const numberInput = document.getElementById(numberId);
+    if (!input || !numberInput) return;
+    hslSliderPairs[key] = bindSliderNumberPair({
+      slider: input,
+      numberInput,
+      min: -100,
+      max: 100,
+      step: 1,
+      fallback: 0,
+      onInput: () => applyHslControlsToClip({ commit: false }),
+      onCommit: () => applyHslControlsToClip({ commit: true }),
     });
   });
 
@@ -9297,6 +12615,7 @@ import {
     writeHsl(clip, hsl);
     fillHsl(clip);
     applyPreviewGrades(resolveAt(state.projectTimeS));
+    updateColorGradeSummary(clip);
     setSaveState(false);
     queueHslSave(clip);
   });
@@ -9307,6 +12626,7 @@ import {
     writeHsl(clip, neutralHslAdjust());
     fillHsl(clip);
     applyPreviewGrades(resolveAt(state.projectTimeS));
+    updateColorGradeSummary(clip);
     setSaveState(false);
     queueHslSave(clip);
   });
@@ -9371,6 +12691,7 @@ import {
       colorWheels.wheels[wheelId] = normalizeColorWheelPoint(point);
       writeColorWheels(clip, colorWheels);
       fillColorWheels(clip);
+      updateColorGradeSummary(clip);
       setSaveState(false);
       queueColorWheelsSave(clip);
     });
@@ -9385,6 +12706,7 @@ import {
       writeColorWheels(clip, colorWheels);
       fillColorWheels(clip);
       applyPreviewGrades(resolveAt(state.projectTimeS));
+      updateColorGradeSummary(clip);
       setSaveState(false);
       queueColorWheelsSave(clip);
     });
@@ -9403,6 +12725,7 @@ import {
     look.conversion_confirmed = true;
     writeColorLook(clip, look);
     fillColorLook(clip);
+    updateColorGradeSummary(clip);
     setSaveState(false);
     queueColorLookSave(clip);
   });
@@ -9453,6 +12776,7 @@ import {
     look.conversion_confirmed = false;
     writeColorLook(clip, look);
     fillColorLook(clip);
+    updateColorGradeSummary(clip);
     setSaveState(false);
     queueColorLookSave(clip);
   });
@@ -9476,6 +12800,7 @@ import {
       if (!look.creative_strength) look.creative_strength = 100;
       writeColorLook(clip, look);
       fillColorLook(clip);
+      updateColorGradeSummary(clip);
       setSaveState(false);
       queueColorLookSave(clip);
     } catch (err) {
@@ -9494,6 +12819,7 @@ import {
     else if (!look.creative_strength) look.creative_strength = 100;
     writeColorLook(clip, look);
     fillColorLook(clip);
+    updateColorGradeSummary(clip);
     setSaveState(false);
     queueColorLookSave(clip);
   });
@@ -9504,9 +12830,13 @@ import {
     const input = document.getElementById("inspector-color-strength");
     const valueEl = document.getElementById("inspector-color-strength-value");
     const look = readColorLook(clip);
-    look.creative_strength = Math.max(0, Math.min(100, Math.round(Number(input && input.value) || 0)));
+    look.creative_strength = Math.max(
+      0,
+      Math.min(100, Math.round(Number(input && input.value) || 0))
+    );
     if (valueEl) valueEl.textContent = String(look.creative_strength);
     writeColorLook(clip, look);
+    updateColorGradeSummary(clip);
     setSaveState(false);
   });
 
@@ -9519,6 +12849,7 @@ import {
   function selectedVideoClip() {
     const clip = selectedAdjustableClip();
     if (!clip || clip.dataset.kind !== "video") return null;
+    if (clip.dataset.available !== "1") return null;
     return clip;
   }
 
@@ -9621,6 +12952,7 @@ import {
     writeSaturationRamp(clip, ramp);
     fillSaturationRamp(clip);
     applyPreviewGrades(resolveAt(state.projectTimeS));
+    updateColorGradeSummary(clip);
     setSaveState(false);
     queueSaturationRampSave(clip);
   }
@@ -9644,6 +12976,7 @@ import {
     if (!clip) return;
     writeSaturationRamp(clip, saturationRampFromControls(clip));
     applyPreviewGrades(resolveAt(state.projectTimeS));
+    updateColorGradeSummary(clip);
     setSaveState(false);
   });
   document.getElementById("inspector-bw-strength")?.addEventListener("change", () => {
@@ -9703,8 +13036,10 @@ import {
     }
   }
 
-  function writeOverlays(clip, overlays) {
+  function writeOverlays(clip, overlays, { bump = true } = {}) {
     clip.dataset.overlays = JSON.stringify(overlays);
+    if (bump) bumpOverlayRevision(overlayRevisions, clip.dataset.studioId);
+    if (!overlayBarDragging) layoutEffectBars();
   }
 
   function overlayActive(overlay, localS, duration) {
@@ -9759,20 +13094,32 @@ import {
     if (overlay.kind === "arrow") {
       return (
         '<svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">' +
-        '<line x1="2" y1="20" x2="72" y2="20" stroke="' + stroke + '" stroke-width="6" stroke-linecap="round"></line>' +
-        '<polygon points="68,6 98,20 68,34" fill="' + stroke + '"></polygon></svg>'
+        '<line x1="2" y1="20" x2="72" y2="20" stroke="' +
+        stroke +
+        '" stroke-width="6" stroke-linecap="round"></line>' +
+        '<polygon points="68,6 98,20 68,34" fill="' +
+        stroke +
+        '"></polygon></svg>'
       );
     }
     if (overlay.kind === "circle") {
       return (
         '<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">' +
-        '<ellipse cx="50" cy="50" rx="46" ry="46" fill="' + fill + '" stroke="' + stroke + '" stroke-width="4"></ellipse></svg>'
+        '<ellipse cx="50" cy="50" rx="46" ry="46" fill="' +
+        fill +
+        '" stroke="' +
+        stroke +
+        '" stroke-width="4"></ellipse></svg>'
       );
     }
     if (overlay.kind === "rectangle") {
       return (
         '<svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">' +
-        '<rect x="3" y="3" width="94" height="94" fill="' + fill + '" stroke="' + stroke + '" stroke-width="4"></rect></svg>'
+        '<rect x="3" y="3" width="94" height="94" fill="' +
+        fill +
+        '" stroke="' +
+        stroke +
+        '" stroke-width="4"></rect></svg>'
       );
     }
     return "";
@@ -9808,11 +13155,13 @@ import {
     const from = overlay.slide_from || "left";
     let shift = "";
     if (from === "right") {
-      shift = "translateX(calc(" + remain + " * (100% + " + (1 - overlay.x - overlay.w) * 100 + "%)))";
+      shift =
+        "translateX(calc(" + remain + " * (100% + " + (1 - overlay.x - overlay.w) * 100 + "%)))";
     } else if (from === "up") {
       shift = "translateY(calc(" + -remain + " * (100% + " + overlay.y * 100 + "%)))";
     } else if (from === "down") {
-      shift = "translateY(calc(" + remain + " * (100% + " + (1 - overlay.y - overlay.h) * 100 + "%)))";
+      shift =
+        "translateY(calc(" + remain + " * (100% + " + (1 - overlay.y - overlay.h) * 100 + "%)))";
     } else {
       shift = "translateX(calc(" + -remain + " * (100% + " + overlay.x * 100 + "%)))";
     }
@@ -9866,7 +13215,9 @@ import {
     const repeated = sectionRepeats(clip) > 1;
     const duration = repeated ? sectionCycleS(clip) : clipDuration(clip);
     const sample = repeated ? sectionSampleS(clip, localS) : localS;
-    const visible = readOverlays(clip).filter((overlay) => overlayActive(overlay, sample, duration));
+    const visible = readOverlays(clip).filter((overlay) =>
+      overlayActive(overlay, sample, duration)
+    );
     if (!visible.length) {
       layer.hidden = true;
       return;
@@ -9878,7 +13229,9 @@ import {
     layer.style.top = box.top + "px";
     layer.style.width = Math.max(1, box.width) + "px";
     layer.style.height = Math.max(1, box.height) + "px";
-    visible.forEach((overlay) => layer.appendChild(buildAnnotation(overlay, layer, interactive, sample)));
+    visible.forEach((overlay) =>
+      layer.appendChild(buildAnnotation(overlay, layer, interactive, sample))
+    );
   }
 
   function syncAnnotations(hit) {
@@ -9901,7 +13254,9 @@ import {
 
   function selectedOverlayClip() {
     if (!state.selected || state.selected.type !== "clip") return null;
-    const clip = clips().find((item) => String(item.dataset.studioId) === String(state.selected.id));
+    const clip = clips().find(
+      (item) => String(item.dataset.studioId) === String(state.selected.id)
+    );
     if (!clip || (clip.dataset.kind !== "photo" && clip.dataset.kind !== "video")) return null;
     return clip;
   }
@@ -9930,9 +13285,13 @@ import {
       button.textContent = overlayLabel(overlay);
       if (overlay.id === selectedOverlayId) button.classList.add("is-selected");
       button.addEventListener("click", () => {
-        selectedOverlayId = overlay.id;
-        fillOverlayInspector(clip);
-        syncAnnotations(resolveAt(state.projectTimeS));
+        if (clip.dataset.kind === "video") {
+          selectTimedOverlay(clip, overlay.id, { focusInspector: false, relayout: true });
+        } else {
+          selectedOverlayId = overlay.id;
+          fillOverlayInspector(clip);
+          syncAnnotations(resolveAt(state.projectTimeS));
+        }
       });
       item.appendChild(button);
       list.appendChild(item);
@@ -9966,7 +13325,8 @@ import {
     setColor("overlay-stroke", current.stroke);
     setColor("overlay-fill", current.fill);
     const animation = document.getElementById("overlay-animation");
-    if (animation && document.activeElement !== animation) animation.value = current.animation || "none";
+    if (animation && document.activeElement !== animation)
+      animation.value = current.animation || "none";
     setNumber("overlay-animation-s", current.animation_s == null ? 0.4 : current.animation_s);
     const slide = document.getElementById("overlay-slide-from");
     if (slide && document.activeElement !== slide) slide.value = current.slide_from || "left";
@@ -9999,7 +13359,8 @@ import {
     next.w = numberOr(document.getElementById("overlay-w"), next.w * 100) / 100;
     next.h = numberOr(document.getElementById("overlay-h"), next.h * 100) / 100;
     next.rotation = numberOr(document.getElementById("overlay-rotation"), next.rotation || 0);
-    next.font_size = numberOr(document.getElementById("overlay-font"), (next.font_size || 0.06) * 100) / 100;
+    next.font_size =
+      numberOr(document.getElementById("overlay-font"), (next.font_size || 0.06) * 100) / 100;
     const text = document.getElementById("overlay-text");
     if (text && next.kind === "text") next.text = text.value;
     const color = document.getElementById("overlay-color");
@@ -10007,10 +13368,14 @@ import {
     const stroke = document.getElementById("overlay-stroke");
     if (stroke && next.kind !== "text" && next.kind !== "image") next.stroke = stroke.value;
     const fill = document.getElementById("overlay-fill");
-    if (fill && (next.kind === "circle" || next.kind === "rectangle")) next.fill = fill.value + "66";
+    if (fill && (next.kind === "circle" || next.kind === "rectangle"))
+      next.fill = fill.value + "66";
     const animation = document.getElementById("overlay-animation");
     if (animation) next.animation = animation.value || "none";
-    next.animation_s = numberOr(document.getElementById("overlay-animation-s"), next.animation_s || 0.4);
+    next.animation_s = numberOr(
+      document.getElementById("overlay-animation-s"),
+      next.animation_s || 0.4
+    );
     const slide = document.getElementById("overlay-slide-from");
     if (slide) next.slide_from = slide.value || "left";
     if (duration > 0 && next.end_s > duration) next.end_s = duration;
@@ -10035,33 +13400,59 @@ import {
     if (save) queueOverlaySave(clip);
   }
 
-  async function saveOverlays(studioId) {
+  async function saveOverlays(studioId, { revision } = {}) {
     const clip = clips().find((item) => String(item.dataset.studioId) === String(studioId));
-    if (!clip) return;
+    if (!clip) return { ok: false, stale: false };
+    const revAtSend =
+      revision == null ? overlayRevisionOf(overlayRevisions, studioId) : Number(revision);
+    const payload = readOverlays(clip);
     const res = await fetch("/api/studio/" + studioId + "/overlays", {
       method: "PATCH",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ overlays: readOverlays(clip) }),
+      body: JSON.stringify({ overlays: payload }),
     });
     const body = await readJson(res);
     if (!res.ok || !body || !body.ok) {
       throw new Error((body && body.detail) || msgOverlayFailed);
     }
-    writeOverlays(clip, body.overlays || []);
+    const localRevision = overlayRevisionOf(overlayRevisions, studioId);
+    if (!shouldApplyOverlayResponse(localRevision, revAtSend)) {
+      // A newer local mutation owns this clip; keep it and let its queued save settle.
+      return { ok: true, stale: true };
+    }
+    writeOverlays(clip, body.overlays || [], { bump: false });
     if (body.clamped) showRootFlash(msgOverlayClamped);
     if (selectedOverlayClip() === clip) fillOverlayInspector(clip);
     syncAnnotations(resolveAt(state.projectTimeS));
     setSaveState(true);
+    return { ok: true, stale: false };
+  }
+
+  function enqueueOverlaySave(clip, { historyGroup = "", onFailure = null } = {}) {
+    const studioId = clip.dataset.studioId;
+    const revision = overlayRevisionOf(overlayRevisions, studioId);
+    setSaveState(false);
+    const run = async () => {
+      const priorGesture = historyGesture;
+      if (historyGroup) historyGesture = historyGroup;
+      try {
+        return await saveOverlays(studioId, { revision });
+      } catch (err) {
+        if (typeof onFailure === "function") onFailure(err, revision);
+        else showRootFlash((err && err.message) || msgOverlayFailed);
+        throw err;
+      } finally {
+        if (historyGroup) historyGesture = priorGesture || "";
+      }
+    };
+    // Continue after prior failures so later inspector/timeline edits still flush.
+    const next = overlaySaveChain.then(run, run);
+    overlaySaveChain = next.catch(() => {});
+    return next;
   }
 
   function queueOverlaySave(clip) {
-    const studioId = clip.dataset.studioId;
-    setSaveState(false);
-    overlaySaveChain = overlaySaveChain
-      .then(() => saveOverlays(studioId))
-      .catch((err) => {
-        showRootFlash((err && err.message) || msgOverlayFailed);
-      });
+    void enqueueOverlaySave(clip);
   }
 
   function addOverlay(kind, assetName) {
@@ -10101,26 +13492,41 @@ import {
     };
     selectedOverlayId = overlay.id;
     writeOverlays(clip, existing.concat([overlay]));
-    fillOverlayInspector(clip);
-    syncAnnotations(resolveAt(state.projectTimeS));
+    if (clip.dataset.kind === "video") {
+      selectTimedOverlay(clip, overlay.id, { focusInspector: false, relayout: true });
+    } else {
+      fillOverlayInspector(clip);
+      syncAnnotations(resolveAt(state.projectTimeS));
+    }
     queueOverlaySave(clip);
   }
 
   function startAnnotationDrag(event, overlayId) {
     if (event.button != null && event.button !== 0) return;
     if (maskDragging) return;
-    if (event.target && event.target.closest && event.target.closest(".studio-mask-box, .studio-mask-resize")) return;
+    if (
+      event.target &&
+      event.target.closest &&
+      event.target.closest(".studio-mask-box, .studio-mask-resize")
+    )
+      return;
     if (maskBoxAtPoint(event.clientX, event.clientY)) return;
     if (maskCanvasHit(event.clientX, event.clientY)) return;
-    const clip = clips().find((item) => String(item.dataset.studioId) === String(state.activeStudioId));
+    const clip = clips().find(
+      (item) => String(item.dataset.studioId) === String(state.activeStudioId)
+    );
     if (!clip) return;
     event.preventDefault();
     event.stopPropagation();
-    selectedOverlayId = overlayId;
-    if (!state.selected || String(state.selected.id) !== String(clip.dataset.studioId)) {
-      selectClip(clip.dataset.studioId, { movePlayhead: false });
+    if (clip.dataset.kind === "video") {
+      selectTimedOverlay(clip, overlayId, { focusInspector: false, relayout: true });
     } else {
-      fillOverlayInspector(clip);
+      selectedOverlayId = overlayId;
+      if (!state.selected || String(state.selected.id) !== String(clip.dataset.studioId)) {
+        selectClip(clip.dataset.studioId, { movePlayhead: false });
+      } else {
+        fillOverlayInspector(clip);
+      }
     }
     const layer = previewAnnotations;
     if (!layer) return;
@@ -10185,20 +13591,52 @@ import {
       }
     });
   }
-  ["overlay-text", "overlay-start", "overlay-end", "overlay-x", "overlay-y", "overlay-w", "overlay-h", "overlay-rotation", "overlay-font", "overlay-color", "overlay-stroke", "overlay-fill", "overlay-animation", "overlay-animation-s", "overlay-slide-from"].forEach(
-    (id) => {
-      const input = document.getElementById(id);
-      if (!input) return;
-      input.addEventListener("change", () => {
-        replaceSelectedOverlay((overlay) => editorOverlayPatch(overlay));
-      });
-    }
-  );
+  [
+    "overlay-text",
+    "overlay-start",
+    "overlay-end",
+    "overlay-x",
+    "overlay-y",
+    "overlay-w",
+    "overlay-h",
+    "overlay-rotation",
+    "overlay-font",
+    "overlay-color",
+    "overlay-stroke",
+    "overlay-fill",
+    "overlay-animation",
+    "overlay-animation-s",
+    "overlay-slide-from",
+  ].forEach((id) => {
+    const input = document.getElementById(id);
+    if (!input) return;
+    input.addEventListener("change", () => {
+      replaceSelectedOverlay((overlay) => editorOverlayPatch(overlay));
+    });
+  });
   document.getElementById("overlay-remove")?.addEventListener("click", () => {
     const clip = selectedOverlayClip();
     if (!clip || !selectedOverlayId) return;
+    if (
+      clip.dataset.kind === "video" &&
+      timedSelection &&
+      isOverlayTimedKind(timedSelection.kind) &&
+      String(timedSelection.id) === String(selectedOverlayId) &&
+      String(timedSelection.clipId) === String(clipId(clip))
+    ) {
+      void removeTimedOverlaySelection();
+      return;
+    }
+    const removedId = selectedOverlayId;
     const overlays = readOverlays(clip).filter((overlay) => overlay.id !== selectedOverlayId);
     selectedOverlayId = overlays.length ? overlays[overlays.length - 1].id : null;
+    if (
+      timedSelection &&
+      isOverlayTimedKind(timedSelection.kind) &&
+      String(timedSelection.id) === String(removedId)
+    ) {
+      clearTimedSelection();
+    }
     writeOverlays(clip, overlays);
     fillOverlayInspector(clip);
     syncAnnotations(resolveAt(state.projectTimeS));
@@ -10318,7 +13756,12 @@ import {
       const end = Number(row.end);
       const last = index === rows.length - 1;
       const beforeEnd = sourceS < end - 1e-9 || (last && sourceS <= end + 1e-3);
-      if (sourceS >= start - 1e-9 && beforeEnd && row.alt != null && Number.isFinite(Number(row.alt))) {
+      if (
+        sourceS >= start - 1e-9 &&
+        beforeEnd &&
+        row.alt != null &&
+        Number.isFinite(Number(row.alt))
+      ) {
         return Number(row.alt).toFixed(1) + " m";
       }
     }
@@ -10350,20 +13793,9 @@ import {
       return;
     }
     const overlap = Boolean(hit.overlapClip && hit.crossfadeProgress != null);
-    paintHud(
-      previewHud,
-      hit.clip,
-      hit.localS || 0,
-      overlap ? hit.crossfadeProgress : null
-    );
+    paintHud(previewHud, hit.clip, hit.localS || 0, overlap ? hit.crossfadeProgress : null);
     if (overlap) paintHud(previewHudB, hit.overlapClip, hit.overlapLocalS || 0, 1);
     else paintHud(previewHudB, null, 0, null);
-  }
-
-  function selectedVideoClip() {
-    const clip = selectedAdjustableClip();
-    if (!clip || clip.dataset.kind !== "video") return null;
-    return clip;
   }
 
   function fillHud(clip) {
@@ -10445,7 +13877,9 @@ import {
       if (
         event.target &&
         event.target.closest &&
-        event.target.closest(".studio-mask-box, .studio-mask-hit, .studio-mask-resize, .studio-mask-remove, #studio-preview-mask-handles")
+        event.target.closest(
+          ".studio-mask-box, .studio-mask-hit, .studio-mask-resize, .studio-mask-remove, #studio-preview-mask-handles"
+        )
       ) {
         return;
       }
@@ -10563,7 +13997,8 @@ import {
         throw new Error((data && data.detail) || msgForwardLoopFailed);
       }
       if (data.transition) clip.dataset.forwardLoopTransition = data.transition;
-      if (data.transition_s != null) clip.dataset.forwardLoopTransitionS = String(data.transition_s);
+      if (data.transition_s != null)
+        clip.dataset.forwardLoopTransitionS = String(data.transition_s);
       if (data.overlap_s != null) clip.dataset.forwardLoopOverlap = String(data.overlap_s);
       if (data.effective_duration_s != null) {
         clip.dataset.effectiveDuration = String(data.effective_duration_s);
@@ -10686,7 +14121,13 @@ import {
     });
     timelineCanvasEl?.addEventListener("click", (event) => {
       if (suppressTimelineClick) return;
-      if (event.target.closest(".studio-clip, .studio-transition, .studio-playhead, .studio-ruler, #studio-music-track, .studio-clip-audio-bar")) return;
+      if (
+        event.target.closest(
+          ".studio-clip, .studio-transition, .studio-playhead, .studio-ruler, #studio-music-track, .studio-clip-audio-bar, .studio-effect-bar, .studio-ramp-curve, #studio-effect-lane"
+        )
+      ) {
+        return;
+      }
       const wasPlaying = state.playing;
       pausePlayback();
       seekFromClientX(event.clientX, {
@@ -10751,8 +14192,7 @@ import {
 
   grid.addEventListener("dragend", () => {
     if (dragCard) dragCard.classList.remove("is-dragging");
-    const changed =
-      dragOrderBefore && dragOrderBefore.join(",") !== orderedIds().join(",");
+    const changed = dragOrderBefore && dragOrderBefore.join(",") !== orderedIds().join(",");
     dragCard = null;
     if (changed) persistOrder();
     else {
@@ -10770,9 +14210,8 @@ import {
       if (clip) {
         const rect = clip.getBoundingClientRect();
         const mark = event.clientX < rect.left + rect.width / 2 ? clip : clip.nextElementSibling;
-        const target = mark && mark.classList && mark.classList.contains("studio-clip")
-          ? mark
-          : null;
+        const target =
+          mark && mark.classList && mark.classList.contains("studio-clip") ? mark : null;
         if (target) target.classList.add("is-drop-before");
       }
       return;
@@ -10801,9 +14240,7 @@ import {
       const beforeId = originalDropBeforeId(event);
       clearOriginalDropMark();
       dragOriginalMediaId = null;
-      const row = document.querySelector(
-        `[data-original-media-id="${CSS.escape(mediaId)}"]`
-      );
+      const row = document.querySelector(`[data-original-media-id="${CSS.escape(mediaId)}"]`);
       if (!row || row.dataset.canPlay !== "1") return;
       if (!reuseDraft || String(reuseDraft.mediaId) !== String(mediaId) || reuseDraft.clip) {
         openOriginalDraft(row);
@@ -11072,7 +14509,9 @@ import {
 
   function sourceClock(clip, localS) {
     const sample = sectionSampleS(clip, Math.max(0, Number(localS) || 0));
-    return loopPlayInS(clip) + sample * playbackSpeed(clip);
+    return speedRampOf(clip)
+      ? sourceInS(clip) + storyToSource(clip, sample)
+      : loopPlayInS(clip) + sample * playbackSpeed(clip);
   }
 
   function mapClock(clip, localS) {
@@ -11124,9 +14563,7 @@ import {
     const line = (gps.line || []).map(finitePoint).filter(Boolean);
     const samples = (gps.marker || []).map(finitePoint).filter(Boolean);
     const tiles = Array.isArray(gps.tiles) ? gps.tiles : [];
-    const parts = [
-      '<rect x="0" y="0" width="100" height="100" fill="' + bg + '"></rect>',
-    ];
+    const parts = ['<rect x="0" y="0" width="100" height="100" fill="' + bg + '"></rect>'];
     tiles.forEach((tile) => {
       const z = Number(tile.z);
       const x = Number(tile.x);
@@ -11168,7 +14605,10 @@ import {
     }
     if (line.length >= 2) {
       const d = line
-        .map((point, index) => (index ? "L" : "M") + sx(point.x).toFixed(2) + " " + sy(point.y).toFixed(2))
+        .map(
+          (point, index) =>
+            (index ? "L" : "M") + sx(point.x).toFixed(2) + " " + sy(point.y).toFixed(2)
+        )
         .join(" ");
       parts.push(
         '<path d="' +
@@ -11197,7 +14637,8 @@ import {
   function placeMapElement(el, clip, localS, interactive) {
     if (!el) return;
     const placement = readMap(clip);
-    const show = placement.enabled && clip && (clip.dataset.kind === "photo" || clip.dataset.kind === "video");
+    const show =
+      placement.enabled && clip && (clip.dataset.kind === "photo" || clip.dataset.kind === "video");
     if (!show) {
       el.hidden = true;
       return;
@@ -11408,10 +14849,172 @@ import {
   loadUiState();
   try {
     const boot = root.dataset.musicPayload;
-    if (boot) applyTracksPayload(JSON.parse(boot));
+    musicRemovedIds.clear();
+    musicPlaylistRevision.value = 0;
+    if (boot) applyTracksPayload(JSON.parse(boot), { acceptRemoved: true });
   } catch (_) {
     state.tracks = [];
   }
+  async function saveSpeedRamp(clip, ramp) {
+    const source = storyToSource(clip, Math.max(0, state.projectTimeS - clipStartTime(clip)));
+    const response = await fetch(`/api/studio/${clipId(clip)}/speed-ramp`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ speed_ramp: ramp }),
+    });
+    const body = await readJson(response);
+    if (!response.ok || !body?.ok) throw new Error(msgSpeedFailed);
+    if (sectionRepeats(clip) > 1 || clips().some((c) => c.dataset.forwardLoop === "1")) {
+      sessionStorage.setItem(
+        CUT_RESTORE_KEY,
+        JSON.stringify({ selectId: clipId(clip), atClipStart: true })
+      );
+      window.location.reload();
+      return;
+    }
+    clip.dataset.speedRamp = JSON.stringify(body.speed_ramp);
+    clip.dataset.playbackSpeed = "1";
+    clip.dataset.slowBar = "null";
+    clip.dataset.effectiveDuration = String(body.effective_duration_s);
+    clip.style.setProperty("--clip-flex", Number(body.effective_duration_s).toFixed(4));
+    if (!body.speed_ramp) clearTimedSelection();
+    const durationLabel = clip.querySelector("[data-clip-duration]");
+    if (durationLabel)
+      durationLabel.textContent = `${Number(body.effective_duration_s).toFixed(1)}s`;
+    const durationLine = document.querySelector("#inspector-clip [data-field='duration-line']");
+    if (durationLine)
+      durationLine.textContent = `${labelInStory}: ${Number(body.effective_duration_s).toFixed(1)} s`;
+    applyTransitionsToDom();
+    layoutTimeline();
+    setProjectTime(clipStartTime(clip) + sourceToStory(clip, source));
+    // After remove, restore 1× preview rate and source-audio placement immediately.
+    applyClipPlayback(previewVideo, clip);
+    if (previewVideo) syncClipAudio(previewVideo, clip);
+    if (body.speed_ramp) seekPlayheadIntoRamp(clip);
+    scheduleLutProxyPrepare(clip);
+    setSaveState(true);
+    timelapseEditor?.fill();
+    rampEditor?.fill();
+  }
+  const rampBounds = (clip) => ({ start: loopPlayInS(clip), end: loopPlayOutS(clip) });
+  rampEditor = createSpeedRampEditor({
+    panel: document.getElementById("inspector-speed-ramp"),
+    getSelection: selectedVideoClip,
+    readRamp: speedRampOf,
+    bounds: rampBounds,
+    pause: pausePlayback,
+    position: (clip) => {
+      const ramp = speedRampOf(clip);
+      if (!ramp)
+        return {
+          left: timeToX(clipStartTime(clip)),
+          width: onePlayS(clip) * timelinePxPerSecond(),
+        };
+      const playStart = loopPlayInS(clip);
+      const regions = rampRegions(ramp);
+      const selectedId = rampEditor?.selectedRegionId?.() || "";
+      const region = regions.find((item) => item.id === selectedId) || regions[0];
+      if (!region) {
+        return {
+          left: timeToX(clipStartTime(clip)),
+          width: onePlayS(clip) * timelinePxPerSecond(),
+        };
+      }
+      const storyLeft = Math.max(0, rampTime(ramp, region.start) - rampTime(ramp, playStart));
+      const storyRight = Math.max(
+        storyLeft,
+        rampTime(ramp, region.end) - rampTime(ramp, playStart)
+      );
+      const pps = timelinePxPerSecond();
+      return {
+        left: timeToX(clipStartTime(clip) + storyLeft),
+        width: Math.max(12, (storyRight - storyLeft) * pps),
+      };
+    },
+    onError: () => showFlash(msgSpeedFailed),
+    save: saveSpeedRamp,
+    onSelect: (clip, options) => selectTimedRamp(clip, options),
+    onContextMenu: (event, clip, options) =>
+      showTimedEffectMenu(event, clip, "ramp", options?.regionId || "", event.currentTarget),
+    isTimedSelected: () =>
+      timedSelectionMatches(timedSelection, "ramp", selectedVideoClip()?.dataset?.studioId || ""),
+  });
+  const timelapsePanel = document.getElementById("inspector-timelapse");
+  timelapseEditor = createTimelapseEditor({
+    panel: timelapsePanel,
+    getSelection: selectedVideoClip,
+    readRamp: speedRampOf,
+    bounds: rampBounds,
+    sectionRepeats,
+    forwardLoop: (clip) => clip?.dataset.forwardLoop === "1",
+    pause: pausePlayback,
+    onError: () => showFlash(msgSpeedFailed),
+    messages: {
+      replaceConfirm: timelapsePanel?.dataset.msgReplaceConfirm,
+      replaceNotice: timelapsePanel?.dataset.msgReplaceNotice,
+      removeRepeat: timelapsePanel?.dataset.msgRemoveRepeat,
+      removeLoop: timelapsePanel?.dataset.msgRemoveLoop,
+      invalid: timelapsePanel?.dataset.msgInvalid,
+      calc: timelapsePanel?.dataset.msgCalc,
+      rangeHint: timelapsePanel?.dataset.msgRange,
+      previewApprox: timelapsePanel?.dataset.msgPreview,
+      stale: timelapsePanel?.dataset.msgStale,
+      applied: timelapsePanel?.dataset.msgApplied,
+    },
+    save: saveSpeedRamp,
+  });
+  const managedColorPanel = document.getElementById("inspector-managed-color");
+  managedColorEditor = createManagedColorEditor({
+    panel: managedColorPanel,
+    getSelectedStudioId: () => selectedAdjustableClip()?.dataset?.studioId || null,
+    getPreviewMediaEl: () => [
+      document.getElementById("studio-preview-video"),
+      document.getElementById("studio-preview-image"),
+      document.getElementById("studio-preview-lut-still"),
+      previewFrame,
+    ],
+    getPreviewSourceTimeS: () => {
+      const clip = selectedAdjustableClip();
+      if (!clip) return 0;
+      try {
+        const hit = resolveAt(state.projectTimeS);
+        if (hit && String(hit.clip?.dataset?.studioId) === String(clip.dataset.studioId)) {
+          return Number(playSourceOffset(clip, hit.localS) || 0);
+        }
+        return 0;
+      } catch (_) {
+        return 0;
+      }
+    },
+    listLuts: async () => {
+      try {
+        const res = await fetch("/api/luts", { headers: { Accept: "application/json" } });
+        if (!res.ok) return [];
+        const data = await res.json();
+        if (Array.isArray(data?.luts)) return data.luts;
+        if (Array.isArray(data?.items)) return data.items;
+        return Array.isArray(data) ? data : [];
+      } catch (_) {
+        return [];
+      }
+    },
+    messages: {
+      convertConfirm: managedColorPanel?.dataset.msgConvertConfirm,
+      managedStatus: managedColorPanel?.dataset.msgManagedStatus,
+      wrappedStatus: managedColorPanel?.dataset.msgWrappedStatus,
+      legacyStatus: managedColorPanel?.dataset.msgLegacyStatus,
+    },
+    onChanged: () => {
+      const clip = selectedAdjustableClip();
+      if (clip) {
+        cacheManagedGradeOnClip(clip, managedColorEditor?.currentGrade?.());
+        scheduleLutProxyPrepare(clip);
+        // Force still-key invalidation for spatial managed grades before seek.
+        applyPreviewGrades(resolveAt(state.projectTimeS));
+        syncPreviewMedia({ seek: true });
+      }
+    },
+  });
   applyVolume();
   applyTransitionsToDom();
   renderMusic();
@@ -11439,7 +15042,10 @@ import {
       selectClip(cutRestore.selectId, { movePlayhead: false });
       setProjectTime(Number(cutRestore.projectTimeS) || 0);
     }
-  } else if (root.dataset.selectId && clips().some((c) => String(c.dataset.studioId) === String(root.dataset.selectId))) {
+  } else if (
+    root.dataset.selectId &&
+    clips().some((c) => String(c.dataset.studioId) === String(root.dataset.selectId))
+  ) {
     selectClip(root.dataset.selectId);
     if (root.dataset.focusField === "title") {
       const titleEl = document.getElementById("inspector-titlecard-title");
@@ -11456,5 +15062,121 @@ import {
     showInspector("inspector-empty");
     updateCutEnabled();
   }
+  function controlSnapshot() {
+    const clip = selectedAdjustableClip();
+    return {
+      project_id: projectId,
+      clip_id: !reuseDraft && state.selected.type === "clip" ? Number(state.selected.id) : null,
+      playhead_s: state.projectTimeS,
+      playing: state.playing,
+      busy:
+        controlPendingWrites > 0 ||
+        controlWriteFailed ||
+        Boolean(
+          historyGesture ||
+          titleSaveTimer ||
+          hslSaveTimer ||
+          colorWheelsSaveTimer ||
+          rampEditor?.isBusy?.()
+        ) ||
+        saveStateEl?.dataset.state === "dirty" ||
+        hasActiveControlGesture({
+          dragCard,
+          musicDragCard,
+          dragOriginalMediaId,
+          edgeDrag,
+          maskDragging,
+          playheadDragging,
+        }),
+      ready: Boolean(
+        !reuseDraft &&
+        clip &&
+        clip.dataset.kind === "video" &&
+        clip.dataset.available === "1" &&
+        !readColorAnimation(clip) &&
+        !readSaturationRamp(clip)?.enabled
+      ),
+    };
+  }
+
   setSaveState(true);
+  const controlPanel = document.getElementById("studio-control");
+  if (controlPanel)
+    controlBridge = mountControlUi({
+      panel: controlPanel,
+      fetchImpl: nativeFetch,
+      hasWriteFailure: () => controlWriteFailed,
+      snapshot: controlSnapshot,
+      whenIdle: async () => {
+        await Promise.resolve();
+        await Promise.all([
+          imageAdjustSaver.whenIdle(),
+          detailControls.whenIdle(),
+          colorSaveChain,
+          rampEditor?.whenIdle?.(),
+          imageSaveChain,
+          hslSaveChain,
+          colorWheelsSaveChain,
+          maskSaveChain,
+          frameSaveChain,
+          overlaySaveChain,
+          mapSaveChain,
+        ]);
+      },
+      resumeSelection: (id) => {
+        if (id !== null) {
+          if (!findClip(grid, id)) throw new Error("Timeline selection unavailable");
+          selectClip(String(id), { movePlayhead: false, controlRestore: true });
+        } else {
+          // Issue #293: a null anchor means "no mandatory selection". Keep a
+          // still-valid current selection (e.g. the ?select= target of an
+          // external timeline.add reload); deselect only when the previously
+          // selected clip is really gone.
+          const current = state.selected.type === "clip" ? findClip(grid, state.selected.id) : null;
+          if (current) return;
+          state.selected = { type: "none", id: null };
+          clips().forEach((clip) => {
+            clip.classList.remove("is-selected");
+            clip.removeAttribute("aria-selected");
+          });
+          showPlaceholder();
+          updateCutEnabled();
+          showInspector("inspector-empty");
+          updateRemoveEnabled();
+        }
+      },
+      applyProject: (result) => {
+        if (result.project_id !== projectId) throw new Error("Project context changed");
+        if (result.navigation_required) {
+          window.location.assign("/studio");
+          return;
+        }
+        const title = result.canonical?.project?.title;
+        if (typeof title !== "string") throw new Error("Project title unavailable");
+        state.title = title;
+        if (titleInput) titleInput.value = title;
+        const emptyTitle = document.getElementById("inspector-empty-title");
+        if (emptyTitle) emptyTitle.textContent = title;
+      },
+      applyCanonical: createCanonicalApplier({
+        snapshot: controlSnapshot,
+        getClip: (id) => findClip(grid, id),
+        writeImage: writeImageAdjust,
+        writeColor: writeColorLook,
+        writeHsl,
+        writeWheels: writeColorWheels,
+        writeDetail,
+        fillInspector: (clip) => {
+          fillImageAdjust(clip);
+          fillColorLook(clip);
+          detailControls.fill(clip);
+        },
+        syncHistory: syncHistoryButtons,
+        refreshPreview: () => {
+          applyPreviewGrades(resolveAt(state.projectTimeS));
+          applyFramePreview(resolveAt(state.projectTimeS));
+        },
+        setSaved: setSaveState,
+      }),
+    });
 })();

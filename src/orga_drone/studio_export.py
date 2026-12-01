@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import os
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, Sequence
 
 from orga_drone.app_prefs import (
     get_last_export_directory,
@@ -25,6 +29,7 @@ from orga_drone.export.studio_config import (
     StudioExportClip,
     StudioExportConfig,
     StudioExportMusic,
+    StudioExportSfx,
 )
 from orga_drone.export.studio_encoder import (
     ProgressCallback,
@@ -32,6 +37,7 @@ from orga_drone.export.studio_encoder import (
     StudioExportError,
     StudioVideoEncoder,
     _protected_identities,
+    _unlink_export_temp,
     get_default_encoder,
     os_access_writable,
 )
@@ -46,9 +52,9 @@ from orga_drone.studio_image import (
     saturation_ramp_from_effect_settings,
 )
 from orga_drone.studio_detail import detail_from_effect_settings
-from orga_drone.studio_color_wheels import color_wheels_from_effect_settings
-from orga_drone.studio_hsl import hsl_adjust_from_effect_settings
-from orga_drone.studio_lut import color_look_from_effect_settings
+from orga_drone.studio_color_wheels import ColorWheels, color_wheels_from_effect_settings
+from orga_drone.studio_hsl import HslAdjust, hsl_adjust_from_effect_settings
+from orga_drone.studio_lut import ColorLook, color_look_from_effect_settings
 from orga_drone.studio_map import gps_from_stored, map_from_effect_settings
 from orga_drone.studio_mask import masks_from_effect_settings
 from orga_drone.studio_overlay import overlays_from_effect_settings
@@ -62,13 +68,20 @@ from orga_drone.studio_export_resolution import (
     resolve_export_directory,
     suggested_export_filename,
 )
+from orga_drone.export.print_ppi import print_size_presets_payload
 from orga_drone.export.still_export import (
+    BEST_JPEG_QUALITY,
+    CUSTOM_JPEG_QUALITY_DEFAULT,
+    CUSTOM_JPEG_QUALITY_MAX,
+    CUSTOM_JPEG_QUALITY_MIN,
     SOCIAL_VIDEO_HEIGHT,
     SOCIAL_VIDEO_WIDTH,
     export_photo_file,
     inspect_photo_preset,
     normalize_share_preset,
+    still_may_contain_location,
 )
+from orga_drone.studio_collage import COLLAGE_KIND, ITEM_KIND_COLLAGE
 from orga_drone.studio_title_card import TITLE_CARD_KIND, display_lines
 
 
@@ -261,7 +274,7 @@ def translate_export_error(
 def _unavailable_sources(db: Database, clips: list[StudioClip]) -> list[dict]:
     missing = []
     for clip in clips:
-        if clip.item_kind == TITLE_CARD_KIND:
+        if clip.item_kind in {TITLE_CARD_KIND, ITEM_KIND_COLLAGE}:
             continue
         try:
             _require_clip_source(db, clip)
@@ -281,6 +294,12 @@ def _project_has_title_cards(db: Database, project_id: int) -> bool:
     )
 
 
+def _project_has_collages(db: Database, project_id: int) -> bool:
+    return any(
+        clip.item_kind == ITEM_KIND_COLLAGE for clip in db.list_studio_items(project_id)
+    )
+
+
 def _project_has_available_photos(db: Database, project_id: int) -> bool:
     for clip in db.list_studio_items(project_id):
         if clip.kind == "photo":
@@ -291,9 +310,11 @@ def _project_has_available_photos(db: Database, project_id: int) -> bool:
 
 
 def _unlock_generated_only_resolutions(db: Database, project_id: int) -> bool:
-    """Title cards or photos may unlock 720/1080 when no video heights exist."""
-    return _project_has_title_cards(db, project_id) or _project_has_available_photos(
-        db, project_id
+    """Title cards, collages, or photos may unlock 720/1080 when no video heights exist."""
+    return (
+        _project_has_title_cards(db, project_id)
+        or _project_has_collages(db, project_id)
+        or _project_has_available_photos(db, project_id)
     )
 
 
@@ -362,6 +383,7 @@ def _clip_to_export_clip(
     locale: str = "en",
     forward: object | None = None,
 ) -> StudioExportClip | None:
+    from orga_drone.studio_speed_ramp import ramp_from_settings
     if clip.item_kind == TITLE_CARD_KIND or clip.kind == TITLE_CARD_KIND:
         seconds = effective_seconds(
             kind=TITLE_CARD_KIND,
@@ -382,6 +404,31 @@ def _clip_to_export_clip(
             background=clip.background or "dark",
             locale=locale,
             label=primary or secondary or "Title card",
+        )
+    if clip.item_kind == ITEM_KIND_COLLAGE or clip.kind == COLLAGE_KIND:
+        from orga_drone.studio_collage import collage_spec_from_raw, normalize_spec
+
+        if not clip.collage_spec:
+            raise StudioExportError("This collage has no layout to export.")
+        try:
+            spec = normalize_spec(collage_spec_from_raw(clip.collage_spec))
+        except Exception as exc:  # noqa: BLE001 — surface as export error
+            raise StudioExportError("This collage layout is invalid.") from exc
+        seconds = effective_seconds(
+            kind=COLLAGE_KIND,
+            photo_duration_s=None,
+            duration_s=clip.collage_duration_s or clip.duration_s,
+            available=True,
+            card_duration_s=clip.collage_duration_s,
+        )
+        if seconds is None or seconds <= 0:
+            return None
+        return StudioExportClip(
+            source_path=None,
+            kind=COLLAGE_KIND,
+            duration_s=float(seconds),
+            collage_spec=spec,
+            label="Collage",
         )
     media, path = _require_clip_source(db, clip)
     kind = clip.kind if clip.kind in {"photo", "video"} else media.kind
@@ -478,32 +525,148 @@ def _clip_to_export_clip(
         )
         if loop_join > 0 and seconds is not None:
             seconds = float(seconds) - loop_join * (repeats - 1)
+    managed_grade_lut = None
+    managed_grade_media = None
+    managed_spatial_source = None
+    managed_spatial_grade_json = None
+    managed_spatial_digest = None
+    managed_spatial_work = None
+    if kind in {"photo", "video"}:
+        from orga_drone.studio_grade_model import read_grade
+        from orga_drone.studio_managed_apply import (
+            ManagedApplyError,
+            bake_managed_grade_cube,
+            grade_is_managed_pointwise,
+            grade_is_managed_sdr,
+            grade_needs_cpu_materialize,
+            managed_grade_digest,
+            require_managed_executable,
+            require_managed_pointwise,
+        )
+        from orga_drone.studio_managed_spatial_export import (
+            materialize_spatial_managed_media,
+            validate_spatial_video_limits,
+        )
+
+        if grade_is_managed_sdr(clip.effect_settings):
+            try:
+                require_managed_executable(clip.effect_settings)
+            except ManagedApplyError as exc:
+                raise StudioExportError(str(exc), code=exc.code.lower()) from exc
+            digest = managed_grade_digest(
+                clip.effect_settings, data_dir=settings.data_dir
+            )
+            model = read_grade(clip.effect_settings)
+            assert digest is not None and model.grade is not None
+            work = settings.data_dir / "export-work" / "managed-grades"
+            work.mkdir(parents=True, exist_ok=True)
+            if grade_is_managed_pointwise(clip.effect_settings):
+                try:
+                    require_managed_pointwise(clip.effect_settings)
+                except ManagedApplyError as exc:
+                    raise StudioExportError(str(exc), code=exc.code.lower()) from exc
+                managed_grade_lut = work / f"managed_{digest[:16]}.cube"
+                try:
+                    if not managed_grade_lut.is_file():
+                        bake_managed_grade_cube(
+                            model.grade,
+                            managed_grade_lut,
+                            data_dir=settings.data_dir,
+                        )
+                except ManagedApplyError as exc:
+                    raise StudioExportError(str(exc), code=exc.code.lower()) from exc
+            elif grade_needs_cpu_materialize(clip.effect_settings):
+                from orga_drone.studio_grade_animation import (
+                    grade_uses_story_local_animation,
+                )
+
+                clip_in = float(clip.source_start or 0.0)
+                clip_out = (
+                    float(clip.source_end) if clip.source_end is not None else None
+                )
+                story_local = grade_uses_story_local_animation(model.grade)
+                plan = spatial_cpu_materialize_plan(
+                    kind=str(kind), story_local=bool(story_local)
+                )
+                if plan == "defer":
+                    # Video + story-local photo: set deferred fields (anchors later).
+                    if kind == "video":
+                        try:
+                            validate_spatial_video_limits(path)
+                        except ManagedApplyError as exc:
+                            raise StudioExportError(
+                                str(exc), code=exc.code.lower()
+                            ) from exc
+                    managed_spatial_source = path
+                    managed_spatial_grade_json = json.dumps(
+                        model.grade, separators=(",", ":"), sort_keys=True
+                    )
+                    managed_spatial_digest = digest
+                    managed_spatial_work = work
+                else:
+                    # Source-local photo only: eager preflight bake.
+                    try:
+                        managed_grade_media = materialize_spatial_managed_media(
+                            path,
+                            model.grade,
+                            work,
+                            kind=kind,
+                            grade_digest=digest,
+                            source_in_s=clip_in,
+                            source_out_s=clip_out,
+                        )
+                    except ManagedApplyError as exc:
+                        raise StudioExportError(
+                            str(exc), code=exc.code.lower()
+                        ) from exc
+            else:
+                raise StudioExportError(
+                    "This managed grade needs a creative LUT resolver before export",
+                    code="unsupported_grade",
+                )
+    managed_spatial_pending = managed_spatial_grade_json is not None
+    managed_color = (
+        managed_grade_lut is not None
+        or managed_grade_media is not None
+        or managed_spatial_pending
+    )
+    export_source = managed_grade_media if managed_grade_media is not None else path
     image = (
-        image_adjust_from_effect_settings(clip.effect_settings)
+        ImageAdjust()
+        if managed_color
+        else image_adjust_from_effect_settings(clip.effect_settings)
         if kind in {"photo", "video"}
         else ImageAdjust()
     )
     from orga_drone.studio_color_animation import color_animation_from_effect_settings
 
     color_anim = (
-        color_animation_from_effect_settings(clip.effect_settings)
+        None
+        if managed_color
+        else color_animation_from_effect_settings(clip.effect_settings)
         if kind == "video"
         else None
     )
     if color_anim is not None and not color_anim.is_active:
         color_anim = None
     color_look = (
-        color_look_from_effect_settings(clip.effect_settings)
+        ColorLook()
+        if managed_color
+        else color_look_from_effect_settings(clip.effect_settings)
         if kind in {"photo", "video"}
         else color_look_from_effect_settings(None)
     )
     hsl = (
-        hsl_adjust_from_effect_settings(clip.effect_settings)
+        HslAdjust()
+        if managed_color
+        else hsl_adjust_from_effect_settings(clip.effect_settings)
         if kind in {"photo", "video"}
         else hsl_adjust_from_effect_settings(None)
     )
     color_wheels = (
-        color_wheels_from_effect_settings(clip.effect_settings)
+        ColorWheels()
+        if managed_color
+        else color_wheels_from_effect_settings(clip.effect_settings)
         if kind in {"photo", "video"}
         else color_wheels_from_effect_settings(None)
     )
@@ -597,15 +760,26 @@ def _clip_to_export_clip(
         detached = detached_audio_from_effect_settings(clip.effect_settings)
         if detached is not None and not detached.is_heard:
             detached = None
+    # Photos are a single graded still → start at 0. Graded video keeps the
+    # full source timeline so trim/speed/repeat/transition map correctly.
+    if managed_grade_media is not None and kind == "photo":
+        export_start = 0.0
+        export_end = None
+    else:
+        export_start = start
+        export_end = end
     return StudioExportClip(
-        source_path=path,
+        source_path=export_source,
         kind=kind or "video",
         duration_s=float(seconds),
-        source_start_s=start,
-        source_end_s=end,
+        source_start_s=export_start,
+        source_end_s=export_end,
         playback_speed=speed,
         zoom_span=zoom_span,
         slow_span=slow_span,
+        speed_ramp=ramp_from_settings(clip.effect_settings) if kind == "video" else None,
+        speed_ramp_source_in_s=float(clip.source_start or 0),
+        speed_ramp_source_out_s=float(clip.source_end) if clip.source_end is not None else media.duration_s,
         detached_audio=detached,
         section_repeats=repeats if kind == "video" else 1,
         forward_loop=forward_active,
@@ -620,6 +794,13 @@ def _clip_to_export_clip(
         ),
         image=image,
         color_animation=color_anim,
+        managed_grade_lut=managed_grade_lut,
+        managed_grade_media=managed_grade_media,
+        managed_spatial_source=managed_spatial_source,
+        managed_spatial_grade_json=managed_spatial_grade_json,
+        managed_spatial_digest=managed_spatial_digest,
+        managed_spatial_work=managed_spatial_work,
+        managed_spatial_story_anchor_s=None,
         color_look=color_look,
         hsl=hsl,
         color_wheels=color_wheels,
@@ -678,6 +859,145 @@ def _snapshot_export_destination(
     return dest, protected_identities, tuple(str(path) for path in protected_paths)
 
 
+def _story_local_spatial_export_eligible(clip: StudioExportClip) -> bool:
+    """Whether Source→Story bake mapping can be established for this clip.
+
+    Supported: constant speed, trim, speed ramp (single play), section repeats
+    and forward-loop (expanded to one bake pass each). Fail closed on slow-bar,
+    forward-loop + speed ramp, and speed ramp + section repeats (ramp story
+    spans must use ramp_passes; section_repeat_slices uses source cycle length).
+    """
+    if clip.slow_span is not None:
+        return False
+    if bool(clip.forward_loop) and clip.speed_ramp is not None:
+        return False
+    if clip.speed_ramp is not None and int(clip.section_repeats or 1) > 1:
+        return False
+    return True
+
+
+def spatial_cpu_materialize_plan(*, kind: str, story_local: bool) -> str:
+    """Decide eager vs deferred spatial CPU materialize for one clip.
+
+    Returns ``\"defer\"`` when Story anchors must be attached first (all video,
+    and story-local photos) or ``\"eager\"`` for source-local photo preflight.
+    """
+    if kind == "video" or story_local:
+        return "defer"
+    return "eager"
+
+
+def _expand_story_local_spatial_passes(
+    clips: list[StudioExportClip],
+) -> list[StudioExportClip]:
+    """Expand repeats / forward-loop into one bake pass per play (#358).
+
+    Reuses ``section_repeat_slices`` so encoder timing stays aligned. Each
+    expanded slice keeps an injective Source→Story map via its own anchor.
+    The parent Story transition / fade-out is restored on the last slice so
+    the outer stitch still matches the unexpanded timeline.
+    """
+    from dataclasses import replace
+
+    from orga_drone.export.studio_encoder import section_repeat_slices
+    from orga_drone.studio_grade_animation import grade_uses_story_local_animation
+
+    out: list[StudioExportClip] = []
+    for clip in clips:
+        if not clip.managed_spatial_grade_json:
+            out.append(clip)
+            continue
+        if clip.managed_spatial_story_anchor_s is None:
+            out.append(clip)
+            continue
+        try:
+            grade = json.loads(clip.managed_spatial_grade_json)
+        except json.JSONDecodeError as exc:
+            raise StudioExportError(
+                "Managed spatial grade payload is invalid",
+                code="unsupported_grade",
+            ) from exc
+        if not grade_uses_story_local_animation(grade):
+            out.append(clip)
+            continue
+        needs_expand = int(clip.section_repeats or 1) > 1 or bool(clip.forward_loop)
+        if not needs_expand:
+            out.append(clip)
+            continue
+        slices = list(section_repeat_slices(clip))
+        if not slices:
+            out.append(clip)
+            continue
+        cursor = float(clip.managed_spatial_story_anchor_s)
+        last = len(slices) - 1
+        for index, slice_clip in enumerate(slices):
+            anchored = replace(
+                slice_clip,
+                managed_spatial_story_anchor_s=cursor,
+            )
+            if index == last:
+                # section_repeat_slices clears the parent Story boundary; put
+                # it back so the outer export stitch keeps the same overlap.
+                anchored = replace(
+                    anchored,
+                    transition_type=clip.transition_type,
+                    transition_s=float(clip.transition_s or 0.0),
+                    transition_curve=clip.transition_curve,
+                    fade_out_s=float(clip.fade_out_s or 0.0),
+                )
+            out.append(anchored)
+            cursor += float(slice_clip.duration_s)
+            if (
+                str(slice_clip.transition_type) == "crossfade"
+                and float(slice_clip.transition_s or 0.0) > 0
+            ):
+                cursor -= float(slice_clip.transition_s)
+    return out
+
+
+def _attach_story_local_spatial_anchors(
+    clips: list[StudioExportClip],
+    applied: Sequence[object],
+) -> list[StudioExportClip]:
+    """Bind Story starts for deferred story-local spatial grades (#358)."""
+    from dataclasses import replace
+
+    from orga_drone.studio_grade_animation import grade_uses_story_local_animation
+    from orga_drone.studio_transition import AppliedTransition, story_starts_s
+
+    boundaries = [bound for bound in applied if isinstance(bound, AppliedTransition)]
+    starts = story_starts_s([c.duration_s for c in clips], boundaries)
+    out: list[StudioExportClip] = []
+    for index, clip in enumerate(clips):
+        if not clip.managed_spatial_grade_json:
+            out.append(clip)
+            continue
+        try:
+            grade = json.loads(clip.managed_spatial_grade_json)
+        except json.JSONDecodeError as exc:
+            raise StudioExportError(
+                "Managed spatial grade payload is invalid",
+                code="unsupported_grade",
+            ) from exc
+        if not grade_uses_story_local_animation(grade):
+            out.append(clip)
+            continue
+        if not _story_local_spatial_export_eligible(clip):
+            raise StudioExportError(
+                "Story-local grade animation export does not support this "
+                "timing combination (slow bar, forward loop with speed ramp, "
+                "or speed ramp with section repeats)",
+                code="unsupported_grade",
+            )
+        out.append(
+            replace(
+                clip,
+                managed_spatial_story_anchor_s=float(starts[index]),
+            )
+        )
+    return _expand_story_local_spatial_passes(out)
+
+
 def prepare_studio_export(
     db: Database,
     *,
@@ -695,6 +1015,10 @@ def prepare_studio_export(
             "The Story is empty. Add a photo, video, or title card before exporting."
         )
     for clip in source_rows:
+        if clip.item_kind == ITEM_KIND_COLLAGE or clip.kind == COLLAGE_KIND:
+            if not clip.collage_spec:
+                raise StudioExportError("This collage has no layout to export.")
+            continue
         if clip.item_kind != TITLE_CARD_KIND:
             _require_clip_source(db, clip)
     heights = collect_project_video_heights(db, project.id)
@@ -758,7 +1082,7 @@ def prepare_studio_export(
                 fade_out_s=fade_out_s(outgoing),
             )
         )
-    export_clips = decorated
+    export_clips = _attach_story_local_spatial_anchors(decorated, applied)
 
     from orga_drone.export.music_mix import require_readable_music
 
@@ -779,6 +1103,30 @@ def prepare_studio_export(
             )
         )
 
+    from orga_drone.studio_sfx import resolve_sfx_trim
+
+    sfx_rows = db.list_studio_sfx(project.id)
+    sfx_tracks: list[StudioExportSfx] = []
+    for sfx_row in sfx_rows:
+        sfx_path = Path(sfx_row.file_path)
+        duration_s = require_readable_music(sfx_path)
+        source_in, source_out = resolve_sfx_trim(
+            duration_s=duration_s,
+            source_in_s=sfx_row.source_in_s,
+            source_out_s=sfx_row.source_out_s,
+        )
+        sfx_tracks.append(
+            StudioExportSfx(
+                source_path=sfx_path,
+                start_s=float(sfx_row.start_s),
+                source_in_s=source_in,
+                source_out_s=source_out,
+                volume=float(sfx_row.volume),
+                fade_in_s=float(sfx_row.fade_in_s),
+                fade_out_s=float(sfx_row.fade_out_s),
+            )
+        )
+
     set_last_export_quality(chosen_quality)
     return StudioExportConfig(
         output_path=dest,
@@ -789,6 +1137,7 @@ def prepare_studio_export(
         project_title=project.title,
         music_tracks=tuple(music_tracks),
         music_start_s=project.music_start_s,
+        sfx_tracks=tuple(sfx_tracks),
         protected_identities=protected_identities,
         protected_paths=protected_path_strs,
     )
@@ -807,6 +1156,70 @@ def append_export_log(message: str) -> None:
             fh.write(f"{stamp} {message.rstrip()}\n")
     except OSError:
         return
+
+
+def _materialize_collage_clips(
+    db: Database,
+    config: StudioExportConfig,
+    *,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+    owned_segments: list[Path] | None = None,
+) -> StudioExportConfig:
+    """Render collage Story items to temporary muted MP4 segments before encode."""
+    from orga_drone.studio_collage_export import render_collage_mp4_segment
+
+    pending = [clip for clip in config.clips if clip.kind == COLLAGE_KIND]
+    if not pending:
+        return config
+    work_root = settings.data_dir / "tmp" / "collage-export"
+    work_root.mkdir(parents=True, exist_ok=True)
+    built: list[StudioExportClip] = []
+    total = max(1, len(pending))
+    done = 0
+    for clip in config.clips:
+        if clip.kind != COLLAGE_KIND:
+            built.append(clip)
+            continue
+        if not clip.collage_spec:
+            raise StudioExportError("This collage has no layout to export.")
+        done += 1
+        if on_progress is not None:
+            on_progress(
+                {
+                    "phase": "preparing",
+                    "clip_index": done,
+                    "clip_total": total,
+                    "percent": int((done - 1) / total * 20),
+                    "current_label": clip.label or "Collage",
+                }
+            )
+        seg = work_root / f"collage-{os.getpid()}-{done}-{int(time.time() * 1000)}.mp4"
+        if owned_segments is not None:
+            owned_segments.append(seg)
+        render_collage_mp4_segment(
+            db,
+            clip.collage_spec,
+            seg,
+            width=int(config.width),
+            height=int(config.height),
+            duration_s=float(clip.duration_s),
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+        )
+        built.append(
+            replace(
+                clip,
+                source_path=seg,
+                kind="video",
+                collage_spec=None,
+                source_start_s=0.0,
+                source_end_s=None,
+                playback_speed=1.0,
+                section_repeats=1,
+            )
+        )
+    return replace(config, clips=tuple(built), require_atomic_publish=True)
 
 
 def run_studio_export(
@@ -829,12 +1242,115 @@ def run_studio_export(
         project_id=project_id,
         quality=quality,
     )
-    return _execute_export_config(
-        config,
-        encoder=encoder,
-        on_progress=on_progress,
-        cancel_event=cancel_event,
-    )
+    owned_segments: list[Path] = []
+    try:
+        config = _materialize_collage_clips(
+            db,
+            config,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+            owned_segments=owned_segments,
+        )
+        return _execute_export_config(
+            config,
+            encoder=encoder,
+            on_progress=on_progress,
+            cancel_event=cancel_event,
+        )
+    finally:
+        for seg in owned_segments:
+            _unlink_export_temp(seg)
+
+
+def _materialize_deferred_spatial_clips(
+    config: StudioExportConfig,
+    *,
+    on_progress: ProgressCallback | None = None,
+    cancel_event: threading.Event | None = None,
+) -> StudioExportConfig:
+    """Grade deferred spatial video clips inside the export job (cancelable)."""
+    from orga_drone.studio_managed_apply import ManagedApplyError
+    from orga_drone.studio_managed_spatial_export import materialize_spatial_managed_media
+
+    pending = [
+        clip
+        for clip in config.clips
+        if clip.managed_spatial_grade_json and clip.managed_spatial_source is not None
+    ]
+    if not pending:
+        return config
+
+    built: list[StudioExportClip] = []
+    total = len(pending)
+    done = 0
+    for clip in config.clips:
+        if not (
+            clip.managed_spatial_grade_json and clip.managed_spatial_source is not None
+        ):
+            built.append(clip)
+            continue
+        if cancel_event is not None and cancel_event.is_set():
+            raise ExportCancelled()
+        grade = json.loads(clip.managed_spatial_grade_json)
+        work = clip.managed_spatial_work or (
+            settings.data_dir / "export-work" / "managed-grades"
+        )
+
+        def _frame_progress(fraction: float, clip_done: int = done) -> None:
+            if on_progress is None:
+                return
+            # Reserve 0-25% for spatial materialization; encoder owns 25-100%.
+            base = (clip_done / total) * 25.0
+            span = (1.0 / total) * 25.0
+            on_progress(
+                {
+                    "phase": "spatial_grade",
+                    "clip_index": clip_done,
+                    "clip_total": total,
+                    "percent": int(min(25, max(0, base + span * fraction))),
+                }
+            )
+
+        try:
+            media = materialize_spatial_managed_media(
+                clip.managed_spatial_source,
+                grade,
+                work,
+                kind=str(clip.kind or "video"),
+                grade_digest=clip.managed_spatial_digest,
+                source_in_s=float(clip.source_start_s or 0.0),
+                source_out_s=(
+                    float(clip.source_end_s)
+                    if clip.source_end_s is not None
+                    else None
+                ),
+                story_anchor_s=clip.managed_spatial_story_anchor_s,
+                playback_speed=float(clip.playback_speed or 1.0),
+                speed_ramp=clip.speed_ramp,
+                cancel_event=cancel_event,
+                on_progress=_frame_progress,
+            )
+        except ManagedApplyError as exc:
+            if exc.code == "CANCELLED":
+                raise ExportCancelled() from exc
+            raise StudioExportError(str(exc), code=exc.code.lower()) from exc
+        photo_graded = str(clip.kind) == "photo"
+        built.append(
+            replace(
+                clip,
+                source_path=media,
+                managed_grade_media=media,
+                managed_spatial_source=None,
+                managed_spatial_grade_json=None,
+                managed_spatial_digest=None,
+                managed_spatial_work=None,
+                managed_spatial_story_anchor_s=None,
+                source_start_s=0.0 if photo_graded else clip.source_start_s,
+                source_end_s=None if photo_graded else clip.source_end_s,
+            )
+        )
+        done += 1
+    return replace(config, clips=tuple(built))
 
 
 def _execute_export_config(
@@ -844,20 +1360,47 @@ def _execute_export_config(
     on_progress: ProgressCallback | None = None,
     cancel_event: threading.Event | None = None,
 ) -> Path:
+    had_deferred_spatial = any(
+        clip.managed_spatial_grade_json for clip in config.clips
+    )
+    config = _materialize_deferred_spatial_clips(
+        config, on_progress=on_progress, cancel_event=cancel_event
+    )
+    spatial_done = had_deferred_spatial and any(
+        clip.managed_grade_media is not None and clip.kind == "video"
+        for clip in config.clips
+    )
+
+    def _encode_progress(progress: dict) -> None:
+        if on_progress is None:
+            return
+        if not spatial_done:
+            on_progress(progress)
+            return
+        mapped = dict(progress)
+        raw = mapped.get("percent")
+        if raw is not None:
+            try:
+                # Map encoder 0-100 onto remaining 25-100 after spatial grade.
+                mapped["percent"] = 25 + int(max(0, min(100, int(raw))) * 0.75)
+            except (TypeError, ValueError):
+                pass
+        on_progress(mapped)
+
     if on_progress is not None:
         on_progress(
             {
                 "phase": "preparing",
                 "clip_index": 0,
                 "clip_total": len(config.clips),
-                "percent": 0,
+                "percent": 25 if spatial_done else 0,
             }
         )
     enc = encoder or get_default_encoder()
     try:
         result = enc.render(
             config,
-            on_progress=on_progress,
+            on_progress=_encode_progress if on_progress is not None else None,
             cancel_event=cancel_event,
         )
     except ExportCancelled:
@@ -938,26 +1481,70 @@ def build_media_export_options_payload(db: Database, media_id: int) -> dict:
     last_dir = get_last_export_directory()
     directory = resolve_export_directory(last_dir)
     presets: list[dict[str, object]] = []
+    source_width: int | None = None
+    source_height: int | None = None
     if media.kind == "photo":
-        for preset in ("best", "whatsapp", "instagram", "tiktok"):
-            spec = inspect_photo_preset(path, preset)
+        adjust = db.get_image_adjust(path)
+        for preset in ("best", "whatsapp", "instagram", "tiktok", "custom"):
+            # Default UI still format is JPEG; also expose PNG copy eligibility
+            # so the client does not claim a byte-copy for a mismatched format.
+            if preset == "best":
+                spec = inspect_photo_preset(
+                    path, preset, image=adjust, still_format="jpeg"
+                )
+                spec_png = inspect_photo_preset(
+                    path, preset, image=adjust, still_format="png"
+                )
+            else:
+                spec = inspect_photo_preset(path, preset, image=adjust)
+                spec_png = None
+            if source_width is None and spec.width is not None and spec.height is not None:
+                # Oriented source size from the best/custom inspect path.
+                if preset in {"best", "custom"}:
+                    source_width = int(spec.width)
+                    source_height = int(spec.height)
             size_tag = None
+            label = preset
             if preset == "instagram":
                 size_tag = "1080x1350"
             elif preset == "tiktok":
                 size_tag = "1080x1920"
-            presets.append(
-                {
-                    "id": preset,
-                    "suggested_filename": _preset_filename(
-                        stem, preset, suffix=spec.suffix, size_tag=size_tag
-                    ),
-                    "width": spec.width,
-                    "height": spec.height,
-                    "copied": spec.copied,
-                }
-            )
+            elif preset == "custom":
+                label = "custom"
+                if spec.width is not None and spec.height is not None:
+                    size_tag = f"{spec.width}x{spec.height}"
+            row: dict[str, object] = {
+                "id": preset,
+                "suggested_filename": _preset_filename(
+                    stem, label, suffix=spec.suffix, size_tag=size_tag
+                ),
+                "width": spec.width,
+                "height": spec.height,
+                "copied": spec.copied,
+            }
+            if spec.jpeg_quality is not None:
+                row["jpeg_quality"] = spec.jpeg_quality
+            if spec.geometry is not None:
+                row["geometry"] = spec.geometry
+            if preset == "best":
+                row["modes"] = ["original", "print"]
+                row["jpeg_quality_default"] = BEST_JPEG_QUALITY
+                row["copied_jpeg"] = bool(spec.copied)
+                row["copied_png"] = bool(spec_png.copied) if spec_png is not None else False
+                # True when EXIF/XMP/raw checks say location may be present
+                # (or detection failed closed). UI uses this so format-mismatch
+                # re-encodes do not claim a GPS strip as the reason.
+                row["location_risk"] = bool(still_may_contain_location(path))
+            if preset == "custom":
+                row["max_width"] = source_width or spec.width
+                row["max_height"] = source_height or spec.height
+                row["aspect_lock_default"] = True
+                row["jpeg_quality_default"] = CUSTOM_JPEG_QUALITY_DEFAULT
+                row["jpeg_quality_min"] = CUSTOM_JPEG_QUALITY_MIN
+                row["jpeg_quality_max"] = CUSTOM_JPEG_QUALITY_MAX
+            presets.append(row)
         default_preset = "best"
+        default_profile = "original"
     else:
         heights = [media_frame_height(db, media)]
         try:
@@ -990,9 +1577,10 @@ def build_media_export_options_payload(db: Database, media_id: int) -> dict:
                 }
             )
         default_preset = "best" if best is not None else "whatsapp"
+        default_profile = None
     if not presets:
         raise StudioExportError("No exportable resolution for this file.")
-    return {
+    payload: dict[str, object] = {
         "media_id": media.id,
         "filename": media.filename,
         "kind": media.kind,
@@ -1001,6 +1589,14 @@ def build_media_export_options_payload(db: Database, media_id: int) -> dict:
         "default_preset": default_preset,
         "presets": presets,
     }
+    if media.kind == "photo":
+        payload["default_profile"] = default_profile
+        payload["source_width"] = source_width
+        payload["source_height"] = source_height
+        payload["print_sizes"] = print_size_presets_payload()
+        payload["bit_depth"] = 8
+        payload["color_pipeline"] = "rgb8"
+    return payload
 
 
 def _video_export_config(
@@ -1063,17 +1659,36 @@ def prepare_media_export(
     overwrite: bool = False,
     image: ImageAdjust | None = None,
     still_format: str | None = None,
+    width: object | None = None,
+    height: object | None = None,
+    lock_aspect: bool = True,
+    jpeg_quality: object | None = None,
 ) -> MediaExportPlan:
     """Validate one photo or video export. Does not render.
 
-    ``image`` grades a photo before the preset. None uses the saved grade.
-    A video ignores both the grade and ``still_format``.
+    ``image`` overrides the basic ImageAdjust for a photo before the preset.
+    None uses the saved ImageAdjust. Persisted HSL/LUT/wheels always apply.
+    A video ignores the grade, ``still_format``, and custom still options.
     """
-    key = normalize_share_preset(preset)
     media, path = _require_export_media(db, media_id)
+    key = normalize_share_preset(preset, allow_custom=(media.kind == "photo"))
     if media.kind == "photo":
+        # Always keep persisted HSL/LUT/wheels. Detail export posts ImageAdjust
+        # keys on every request; dropping color_raw when ``image`` is set was
+        # ignoring advanced color while the server preview still applied it.
+        color_raw = db.get_image_adjust_json(path)
         adjust = image if image is not None else db.get_image_adjust(path)
-        spec = inspect_photo_preset(path, key, image=adjust, still_format=still_format)
+        spec = inspect_photo_preset(
+            path,
+            key,
+            image=adjust,
+            color_raw=color_raw,
+            still_format=still_format,
+            width=width,
+            height=height,
+            lock_aspect=lock_aspect,
+            jpeg_quality=jpeg_quality,
+        )
         dest, identities, protected = _snapshot_export_destination(
             db,
             output_path,
@@ -1117,19 +1732,34 @@ def run_media_export(
     cancel_event: threading.Event | None = None,
     image: ImageAdjust | None = None,
     still_format: str | None = None,
+    width: object | None = None,
+    height: object | None = None,
+    lock_aspect: bool = True,
+    jpeg_quality: object | None = None,
 ) -> Path:
     """Export one library photo as a still, or one video through the Studio encoder.
 
-    ``image`` grades a photo before the preset. None uses the saved grade.
-    A video ignores both the grade and ``still_format``.
+    ``image`` overrides the basic ImageAdjust for a photo before the preset.
+    None uses the saved ImageAdjust. Persisted HSL/LUT/wheels always apply.
+    A video ignores the grade, ``still_format``, and custom still options.
     """
     media, path = _require_export_media(db, media_id)
     adjust = image
     fmt = None
+    custom_w = None
+    custom_h = None
+    custom_lock = True
+    custom_q = None
+    color_raw = None
     if media.kind == "photo":
+        color_raw = db.get_image_adjust_json(path)
         if adjust is None:
             adjust = db.get_image_adjust(path)
         fmt = still_format
+        custom_w = width
+        custom_h = height
+        custom_lock = lock_aspect
+        custom_q = jpeg_quality
     plan = prepare_media_export(
         db,
         media_id,
@@ -1138,6 +1768,10 @@ def run_media_export(
         overwrite=overwrite,
         image=adjust,
         still_format=fmt,
+        width=custom_w,
+        height=custom_h,
+        lock_aspect=custom_lock,
+        jpeg_quality=custom_q,
     )
     if plan.kind == "photo":
         if on_progress is not None:
@@ -1159,7 +1793,12 @@ def run_media_export(
                 protected_identities=plan.protected_identities,
                 cancel_event=cancel_event,
                 image=adjust,
+                color_raw=color_raw,
                 still_format=fmt,
+                width=custom_w,
+                height=custom_h,
+                lock_aspect=custom_lock,
+                jpeg_quality=custom_q,
             )
         except ExportCancelled:
             append_export_log(
@@ -1185,3 +1824,55 @@ def run_media_export(
         on_progress=on_progress,
         cancel_event=cancel_event,
     )
+
+
+def start_studio_export_job(
+    store: Any,
+    work: "Callable[[ProgressCallback | None, threading.Event | None], Path]",
+    translate: "Callable[[str], str]",
+) -> str:
+    """Start one Studio export job in a worker thread (issue #282).
+
+    Shared by the HTTP route and the Control API so both launch the same
+    render pipeline. The caller runs the preflight validation first and
+    supplies the blocking work closure. Returns the job id; raises
+    ``StudioExportError`` when an export is already running. ``store`` is the
+    app's ``ExportJobStore`` (imported lazily to keep this module's import
+    graph unchanged).
+    """
+
+    job = store.try_create()
+    if job is None:
+        raise StudioExportError(
+            "An export is already running. Wait for it to finish."
+        )
+    cancel_event = store.cancel_event(job.id)
+
+    def _worker() -> None:
+        store.mark_running(job.id)
+
+        def on_progress(progress: dict) -> None:
+            store.apply_progress(job.id, progress)
+
+        try:
+            result = work(on_progress, cancel_event)
+            store.complete(
+                job.id,
+                output_path=str(result),
+                directory=str(result.parent),
+            )
+        except ExportCancelled:
+            store.finish_cancelled(job.id)
+        except StudioExportError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                store.finish_cancelled(job.id)
+            else:
+                store.fail(job.id, translate_export_error(exc, translate))
+        except Exception as exc:  # noqa: BLE001
+            if cancel_event is not None and cancel_event.is_set():
+                store.finish_cancelled(job.id)
+            else:
+                store.fail(job.id, f"Export failed: {exc}")
+
+    threading.Thread(target=_worker, name=f"studio-export-{job.id}", daemon=True).start()
+    return job.id

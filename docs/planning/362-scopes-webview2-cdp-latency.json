@@ -1,0 +1,26 @@
+{
+  "develop_sha": "572d6e646dbf0f54a0123ab24533eb048b834d9d",
+  "runtime": "source-app WebView2 CDP",
+  "packaged_exe": false,
+  "cold_p50_ms": 177,
+  "cold_p95_ms": 190.89999999850988,
+  "warm_p50_ms": 171.40000000223517,
+  "warm_p95_ms": 176.79999999701977,
+  "heap_delta_samples": [
+    55748693,
+    -20122207,
+    24318691,
+    -24431764,
+    24444589,
+    -23934537,
+    23969256,
+    -23976876,
+    23980504,
+    -24170592
+  ],
+  "panel_metrics": {
+    "lastProcessMs": 10.699999999254942,
+    "droppedFrames": 0,
+    "acceptedFrames": 12
+  }
+}

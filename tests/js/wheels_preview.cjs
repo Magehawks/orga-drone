@@ -18,17 +18,36 @@ const context = {
     setTimeout: f => { const id = nextTimer++; timers.set(id, f); return id; },
     clearTimeout: id => timers.delete(id),
   },
-  state: { playing: false }, compareBeforeAfter: false, reuseDraft: null,
+  state: { playing: false }, colorComparison: null, reuseDraft: null,
+  quantizePreviewTime: (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.round(n * 10) / 10 : 0;
+  },
+  buildPreviewFrameUrl: (studioId, opts = {}) => {
+    const params = new URLSearchParams();
+    if (opts.t_s != null && opts.t_s !== '') params.set('t_s', String(opts.t_s));
+    if (opts.story_s != null && Number.isFinite(Number(opts.story_s))) {
+      params.set('story_s', String(Number(opts.story_s)));
+    }
+    if (opts.detail != null && opts.detail !== '') params.set('detail', String(opts.detail));
+    if (opts.before) params.set('before', '1');
+    return `/api/studio/${encodeURIComponent(String(studioId))}/preview-frame?${params}`;
+  },
   readColorAnimation: () => null,
+  forwardLoopActive: () => false, sectionRepeats: () => 1,
   readImageAdjust: clip => JSON.parse(clip.dataset.imageAdjust || '{}'),
   readHsl: () => ({ ranges: {} }),
   hslIsNeutral: () => true,
   lutProxySrcFor: () => "",
   lutWebglReadyFor: () => false,
   lutProxyPreparingFor: () => false,
+  managedGradeForClip: () => null,
+  managedGradeNeedsCpuPreviewStill: () => false,
+  ensureManagedGradeCached: async () => null,
+  managedLutPrecisionHint: () => "rgba8",
   msgLutChipProxyPreparing: 'Preparing color preview',
   previewVideo: null, previewVideoB: null, lutProxyActiveFor: () => false,
-  playbackSpeed: () => 1, slowBarOf: () => null,
+  playbackSpeed: () => 1, slowBarOf: () => null, speedRampOf: () => null,
   schedulePreviewBlit() {}, drawPrivacyMasks() {},
   colorSaveChain: Promise.resolve(), imageSaveChain: Promise.resolve(),
   hslSaveChain: Promise.resolve(), msgHslChipPlaying: 'Playing without HSL preview',
@@ -37,8 +56,8 @@ const context = {
   msgWheelNeutral: 'Neutral',
   resolveAt: () => null,
   URL: { createObjectURL: blob => blob.id, revokeObjectURL() {} },
-  Image: class { decode() { return new Promise(resolve => decodes.push({ resolve })); } },
-  AbortController, Number, JSON, Math,
+  Image: class { removeAttribute() {} decode() { return new Promise(resolve => decodes.push({ resolve })); } },
+  AbortController, Number, JSON, Math, URLSearchParams,
   fetch: (url, options) => new Promise(resolve => requests.push({ url, options, resolve })),
 };
 vm.createContext(context);
@@ -95,5 +114,14 @@ async function reply(request, id) {
   context.state.playing = true;
   context.scheduleLutPreviewStill(clip, 2);
   assert.equal(chip.textContent, 'Playing without color grading preview; pause or seek to see it');
+  // Issue #294 Phase A: looped playback without a proxy names the loop cause.
+  context.forwardLoopActive = () => true;
+  context.scheduleLutPreviewStill(clip, 2);
+  assert.equal(chip.textContent, 'Playing looped; color grading preview appears on pause');
+  context.forwardLoopActive = () => false;
+  context.sectionRepeats = () => 3;
+  context.scheduleLutPreviewStill(clip, 2);
+  assert.equal(chip.textContent, 'Playing looped; color grading preview appears on pause');
+  context.sectionRepeats = () => 1;
   console.log('Colour-wheel preview lifecycle passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

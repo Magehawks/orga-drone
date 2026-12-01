@@ -21,6 +21,71 @@ the architecture, use [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Current state
 
+- `studio/sfx-lane.js` owns SFX placement math, clip bars, peak-waveform
+  windowing, and the preview gain envelope. `studio.js` paints from the cached
+  peaks, persists through the existing SFX routes, and does not decode audio
+  during drag or resize. See ADR 0036 and `tests/js/sfx_lane.test.js`.
+- `studio/speed-ramp.js` is the pure curve/time-map counterpart to Python.
+  `studio/speed-ramp-editor.js` owns the compact curve draft, pointer completion,
+  cancellation and numeric controls. The entry injects selection, bounds,
+  persistence, timeline positioning and playback callbacks. The editor never
+  writes another feature's dataset. `placeRampRegion` stores one Source region
+  on the same payload: 1× outside, the existing curve inside. ADR 0038 stores
+  up to three of those regions as `v: 2` on the same key. See ADR 0034,
+  ADR 0037 and `tests/js/speed_ramp.test.js`.
+- `studio/timelapse.js` is the pure target-duration / speed-multiplier draft
+  helper (1×–20×) that builds flat ADR 0034 payloads. `studio/timelapse-editor.js`
+  owns the Inspector Timelapse draft, conflict messaging and explicit Apply.
+  It saves through the shared speed-ramp endpoint and never invents a second
+  timing model. See `tests/js/timelapse.test.js` and `studio_timelapse.py`.
+
+- `studio/color-compare.js` owns the temporary hold input, comparison request,
+  abort/decode token and decoded picture. The entry injects the selected paused
+  clip/source-time identity, save settling and redraw callback. It never writes
+  clip data, history or caches. The existing preview-frame route neutralizes only
+  comparison inputs while retaining technical conversion; the compositor uses
+  the temporary picture for the selected layer, without replacing either normal
+  still owner. Release restores the normal rendering path immediately.
+
+- `studio/color-workspace.js` owns pure Creative/Pro helpers: per-clip Quick Look
+  request tokens, inspector-refresh gating when selection changes mid-flight, and
+  grade-summary part formatting. The entry still owns DOM fills and saves.
+- `studio/preview-frame-url.js` builds preview-frame query strings including
+  optional `story_s` (#358). The entry passes Story playhead time into LUT
+  stills, live scopes, and color-compare fetches.
+- `studio/grade-api.js` owns Grade HTTP helpers (GET/PUT/wrap/convert-managed/
+  `postGradeCommand`) and primaries step upsert helpers for ADR 0035 managed
+  grades. `studio/managed-color-editor.js` owns the Managed Color Workspace
+  inspector panel (wrap/convert/reset and primaries sliders). The entry mounts
+  the panel and refreshes it from image-inspector fill; preview invalidation
+  stays in the entry. `studio/managed-curve-editor.js` owns the seven managed
+  curve families (RGB/luma/hue-sat maps) via `upsert_step_params` commands.
+  `studio/managed-selection-editor.js` owns linear/radial/brush/polygon masks and
+  RGB/HSL/luma qualifiers bound to a managed step. See
+  `tests/js/grade_api.test.js` and `tests/js/managed_color_editor.test.js`.
+  `studio/managed-lut-editor.js` owns the managed creative-lut-v1 step against
+  confined local `.cube` assets. `studio/managed-step-editor.js` owns the
+  serial step list (enable/mix/reorder) via `postGradeCommand`.
+  `studio/preview-token.js` owns async preview identity tokens (#363).
+  Parameter body edits use `upsert_step_params` / selection commands; full grade
+  PUT remains an escape hatch only.
+
+- `studio/scopes/` owns ScopeFrameV1 validation, fixture frames, reference
+  histogram/waveform/parade/vectorscope accumulation, canvas paint, the Pro
+  scopes panel (#362), the #366 tap controller/capability probe, and the
+  `managed-preview-frame-v1` producer (`preview-tap.js`) that tags #359
+  preview-frame stills for live scopes. Display blit / CSS / untagged WebGL
+  remain refused; fixtures stay disclosed.
+
+- `studio/control-bridge.js` owns the opt-in local control polling handshake and
+  compact Studio disclosure. The entry injects snapshots, queued-save settling,
+  and canonical image/color/HSL/wheels/detail/inspector/history/preview callbacks.
+  The bridge never imports the entry, saves clip properties itself, or simulates
+  editing clicks. Canonical values use existing image/color/HSL/wheel/detail
+  writers and invalidate existing preview/proxy caches. Preview acknowledgement
+  means refresh requested, not confirmed rendering. See `docs/CONTROL_API.md` and
+  ADR 0032.
+
 - `studio.js` is an ES module entry (IIFE internally) with roughly 465 function
   declarations.
 - `studio/export.js` owns the export dialog, options, progress, cancel, and
@@ -174,6 +239,7 @@ that boundary. Do not add a bundler, transpiler, or framework.
 | Clip timing, cut, speed, repeat, transitions | `studio_cut.py`, `studio_speed.py`, `studio_transition.py`, `studio_estimate.py`, `studio_effect_lane.py`, `studio_forward_loop.py` | `/reorder`, `/photo-duration`, `/cut`, `/section`, `/speed`, `/transition`, `/forward-loop`, `/loop-effect` |
 | Color, LUT, HSL, wheels, detail | `studio_image.py`, `studio_hsl.py`, `studio_color_wheels.py`, `studio_lut.py`, `studio_detail.py`, `studio_looks.py`, `studio_color_animation.py` | `/image`, `/look`, `/color`, `/hsl`, `/color-wheels`, `/detail`, `/color-animation`, `/saturation-ramp` |
 | Preview stills and playback proxy | `studio_preview_frame.py`, `studio_playback_proxy.py` | `/preview-frame`, `/playback-proxy` |
+| Collage layout and still export | `studio_collage.py`, `studio_collage_still.py` | `/api/studio/collages`, `/collage`, `/collage/preview`, `/collage/export` |
 | Masks, overlays, map, HUD, frame, audio | `studio_mask.py`, `studio_overlay.py`, `studio_map.py`, `studio_hud.py`, `studio_frame.py`, `studio_audio.py` | `/masks`, `/overlays`, `/map`, `/hud`, `/frame`, `/clip-audio` |
 | Projects, music, history | `studio_history.py`, `studio_audio.py`, `db/__init__.py` | `/api/studio/projects*`, `/music*`, `/history/*` |
 | Export | `studio_export.py`, `export/` | `/api/studio/export*` |
@@ -252,7 +318,10 @@ enforce it only after the migration is complete.
 
 ## Migration order
 
-Each step is independently mergeable and behavior-neutral.
+Each approved extraction step is independently mergeable and behavior-neutral.
+The target map does not require refactoring unrelated areas for every fix/feature.
+Select validation by risk using [`PR_E2E.md`](PR_E2E.md); preserve the focused
+module and sensitive-pipeline regression expectations above.
 
 1. **PR 1 (done):** JavaScript tooling and CI for new module paths.
 2. **PR 3 (done):** one ES-module entry point; no code moved.
@@ -265,7 +334,8 @@ Each step is independently mergeable and behavior-neutral.
 9. **Color controls:** HSL, wheels, LUT, color points.
 10. **Timeline, music, preview/playback.**
 11. **Masks, overlays, map, HUD, frame.**
-12. **Entry slim-down:** target 500–1,000 lines.
+12. **Entry slim-down:** retain boot/wiring responsibilities as approved slices
+    are extracted; no line-count quota or blanket extraction prerequisite.
 
 ## Non-goals
 

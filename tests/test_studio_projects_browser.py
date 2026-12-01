@@ -328,12 +328,25 @@ def test_http_project_api_list_create_open_update_delete(
     assert 'id="studio-projects-back"' in title_cluster
     assert 'id="studio-project-title"' in title_cluster
     assert "studio-project-identity-label" in title_cluster
+    # Topbar actions include Photo/Story focus toggle plus Export MP4.
     actions = after_creator.split("studio-topbar-actions", 1)[1].split(
-        "</div>", 1
+        "studio-workspace", 1
     )[0]
+    assert 'id="studio-context-photo"' in actions
+    assert 'id="studio-context-story"' in actions
+    assert 'id="studio-photo-still-export-open"' in actions
+    assert "studio-topbar-photo-export" in actions
     assert 'id="studio-export-open"' in actions
+    assert "studio-topbar-export" in actions
     assert "studio-clear-form" not in actions
     assert 'id="studio-projects-back"' not in actions
+    assert 'id="inspector-photo-still-export"' not in after_creator
+    # Accent discipline: secondary topbar links stay ghost; Export is the filled CTA.
+    assert 'class="button ghost studio-back"' in after_creator
+    assert (
+        'class="button ghost studio-icon-button" id="studio-projects-back"'
+        in after_creator
+    )
     toolbar = after_creator.split("studio-timeline-toolbar", 1)[1].split(
         "studio-timeline-row", 1
     )[0]
@@ -409,12 +422,12 @@ def test_add_and_browse_badge_are_scoped_to_open_project(
     assert clips_b[0].media_path == item.path
 
     browse = c.get("/browse")
-    assert "In Studio" in browse.text or "Im Studio" in browse.text
+    assert 'class="is-in-open-studio"' in browse.text
 
     c.get(f"/studio?project_id={a.id}")
     browse_a = c.get("/browse")
     assert f'action="/media/{mid}/studio/add"' in browse_a.text
-    assert "In Studio" not in browse_a.text and "Im Studio" not in browse_a.text
+    assert 'class="is-in-open-studio"' not in browse_a.text
 
 
 def test_clear_only_affects_open_project(

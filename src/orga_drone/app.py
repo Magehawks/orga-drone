@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from orga_drone.timeline_actions import apply_timeline
+from orga_drone.studio_history import transactional_story_edit
+from orga_drone.project_actions import (
+    ProjectActionError, create_project, open_project, rename_project, delete_project,
+    read_projects,
+)
 from orga_drone import __version__
 from orga_drone.app_prefs import get_check_updates, set_check_updates
 from orga_drone.config import settings
@@ -25,7 +32,7 @@ from orga_drone.local_cache import (
     clear_regenerable_cache,
     format_bytes as format_cache_bytes,
 )
-from orga_drone.local_http import LoopbackOriginMiddleware
+from orga_drone.local_http import LoopbackOriginMiddleware, write_is_allowed
 from orga_drone.updates import OFFICIAL_DOWNLOAD_URL, UpdateChecker, installed_version
 from orga_drone.browse_timeline import (
     build_timeline_nav,
@@ -48,6 +55,7 @@ from orga_drone.studio_forward_loop import (
     soundtrack_once_s,
 )
 from orga_drone.studio_effect_lane import stored_lane
+from orga_drone.studio_speed_ramp import ramp_client_state
 from orga_drone.studio_estimate import (
     DEFAULT_PHOTO_DURATION_S,
     effective_seconds,
@@ -88,6 +96,10 @@ from orga_drone.studio_detail import (
 from orga_drone.studio_looks import (
     look_id_from_effect_settings,
     quick_looks_preview_model,
+)
+from orga_drone.photo_color import (
+    photo_color_needs_server_preview,
+    photo_color_parts,
 )
 from orga_drone.lut_library import (
     LutInUseError,
@@ -138,6 +150,11 @@ from orga_drone.studio_overlay import (
     resolve_overlay_asset,
     store_overlay_asset,
 )
+from orga_drone.studio_collage import (
+    COLLAGE_KIND,
+    collage_spec_from_raw,
+    public_collage_spec,
+)
 from orga_drone.studio_title_card import TITLE_CARD_KIND, display_lines
 from orga_drone.studio_transition import (
     apply_for_items,
@@ -176,7 +193,14 @@ from orga_drone.theme import (
     prefs_from_cookies,
     save_theme_file,
 )
-from orga_drone.thumbs import browser_can_display_photo, ensure_photo_preview, ensure_thumbnail
+from orga_drone.thumbs import (
+    browser_can_display_photo,
+    ensure_hero_thumbnail,
+    ensure_photo_preview,
+    ensure_thumbnail,
+)
+
+_LOG = logging.getLogger("orga_drone.app")
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = PACKAGE_DIR / "templates"
@@ -327,16 +351,42 @@ def browse_filter_query(filters: dict[str, Any], *, page: int | None = None) -> 
 
 
 def create_app() -> FastAPI:
+    from orga_drone.control import ControlError, ControlService
+    from orga_drone.control_routes import control_router
+    from orga_drone.studio_history import invalidate_control_revision
+
     settings.ensure_dirs()
     clear_studio_history()
     db = Database(settings.db_path)
+    try:
+        from orga_drone.grade_backup import GradeBackupError
+        from orga_drone.studio_grade_persistence import startup_backup_if_needed
+
+        startup_backup_if_needed(settings.data_dir, app_version=__version__)
+    except (GradeBackupError, OSError):
+        # Backup failure must not block library browsing; canonical writes stay
+        # disabled until a verified backup exists.
+        pass
 
     app = FastAPI(title="orga-drone", version=__version__)
     app.add_middleware(LoopbackOriginMiddleware)
     app.state.db = db
+    control = ControlService(db, settings.data_dir)
+    app.state.control = control
+    app.include_router(control_router(control, settings.host))
+
+    @app.exception_handler(ControlError)
+    async def control_error(request: Request, exc: ControlError) -> JSONResponse:
+        return JSONResponse({"error": {"code": exc.code}}, status_code=exc.status,
+                            headers={"Cache-Control": "no-store"})
 
     @app.middleware("http")
     async def attach_story_history_headers(request: Request, call_next):  # type: ignore[no-untyped-def]
+        # Invalidate before manual requests, including setters outside Story history.
+        # Failed/no-op manual requests conservatively invalidate as well.
+        manual = request.url.path.startswith(("/api/studio", "/studio/")) and not request.url.path.startswith("/api/studio/control/") and not request.url.path.endswith("/playback-proxy")
+        if manual and request.method not in {"GET", "HEAD", "OPTIONS"} and write_is_allowed(request):
+            invalidate_control_revision()
         response = await call_next(request)
         path = request.url.path
         if request.method in {"GET", "HEAD", "OPTIONS"}:
@@ -378,7 +428,7 @@ def create_app() -> FastAPI:
         return clip
 
     def _playback_proxy_request_for_clip(clip: Any) -> PlaybackProxyRequest | None:
-        """Static single-clip proxy eligibility, including no animated color."""
+        """Static single-clip proxy eligibility (one graded cycle; no animated color)."""
         if (clip.kind or "") != "video":
             return None
         look = color_look_from_effect_settings(clip.effect_settings)
@@ -396,8 +446,8 @@ def create_app() -> FastAPI:
             return None
         if stored_lane(clip.effect_settings).get("slow_bar") is not None:
             return None
-        if section_repeats_from_effect_settings(clip.effect_settings) != 1:
-            return None
+        # Forward-loop and section repeats reuse one graded proxy cycle; the
+        # preview maps wraps/overlaps in proxy-local time (#294 Phase B).
         start = max(0.0, float(clip.source_start or 0.0))
         end_raw = clip.source_end if clip.source_end is not None else clip.duration_s
         if end_raw is None:
@@ -419,6 +469,7 @@ def create_app() -> FastAPI:
 
     app.state.scan_jobs = ScanJobStore()
     app.state.export_jobs = ExportJobStore()
+    control.export_jobs = app.state.export_jobs
     app.state.update_checker = UpdateChecker()
 
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -724,6 +775,58 @@ def create_app() -> FastAPI:
             ]
         }
 
+    def _sfx_clip_client_payload(project_id: int, clip: Any) -> dict[str, Any]:
+        path = Path(clip.file_path)
+        available = path.is_file()
+        token = "0"
+        if available:
+            try:
+                st = path.stat()
+                token = hashlib.sha256(
+                    f"sfx:{clip.id}:{clip.file_path}:{int(st.st_mtime)}:{st.st_size}".encode()
+                ).hexdigest()[:16]
+            except OSError:
+                token = "0"
+        return {
+            "id": clip.id,
+            "position": clip.position,
+            "available": available,
+            "display_name": clip.display_name,
+            "volume": clip.volume,
+            "fade_in_s": clip.fade_in_s,
+            "fade_out_s": clip.fade_out_s,
+            "duration_s": clip.duration_s,
+            "start_s": clip.start_s,
+            "source_in_s": clip.source_in_s,
+            "source_out_s": clip.source_out_s,
+            "stream_url": (
+                f"/api/studio/projects/{project_id}/sfx/{clip.id}/stream?v={token}"
+                if available
+                else None
+            ),
+            "waveform_url": (
+                f"/api/studio/projects/{project_id}/sfx/{clip.id}/waveform?v={token}"
+                if available
+                else None
+            ),
+        }
+
+    def _sfx_tracks_client_payload(project_id: int) -> dict[str, Any]:
+        return {
+            "clips": [
+                _sfx_clip_client_payload(project_id, clip)
+                for clip in db.list_studio_sfx(project_id)
+            ]
+        }
+
+    def _raise_sfx_value_error(exc: ValueError) -> NoReturn:
+        msg = str(exc)
+        if msg == "sfx_limit":
+            raise HTTPException(status_code=409, detail="sfx_limit") from exc
+        if "not found" in msg:
+            raise HTTPException(status_code=404, detail=msg) from exc
+        raise HTTPException(status_code=400, detail=msg) from exc
+
     def _studio_summary(project_id: int, items: list[Any]) -> Any:
         return summarize_studio_items(
             items,
@@ -757,7 +860,7 @@ def create_app() -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request) -> HTMLResponse:
-        """Home — entry actions and a hero from an already cached thumbnail."""
+        """Home — entry actions and a mid-res hero from local JPEG caches."""
         recent = db.list_media(sort="recorded_at", order="desc", limit=8)
         favorites = db.list_media(sort="recorded_at", order="desc", favorite=True, limit=8)
         hero_pool = db.list_media(sort="recorded_at", order="desc", limit=24)
@@ -772,6 +875,13 @@ def create_app() -> FastAPI:
             if resolve_media_file(db, item) is not None
             and cached_thumbnail(settings.data_dir, item.id) is not None
         ]
+        # Issue #335: warm mid-res hero caches in the background after grid
+        # thumbnails exist, so a later Home visit paints the hero without an
+        # ffmpeg/Pillow generation pause. Fire-and-forget; the first paint
+        # keeps the logo/480 fallback until the cache exists.
+        from orga_drone.home_hero import warm_hero_cache_async
+
+        warm_hero_cache_async(db, limit=len(hero_pool))
         return render(
             request,
             "dashboard.html",
@@ -840,6 +950,7 @@ def create_app() -> FastAPI:
         msg: str | None = None,
         added: int | None = None,
         skipped: int | None = None,
+        selected: str | None = None,
     ) -> HTMLResponse:
         has_gps = {"yes": True, "no": False}.get(gps or "")
         flows_only = {"yes": True, "no": False}.get(flows or "")
@@ -912,6 +1023,20 @@ def create_app() -> FastAPI:
             if open_project is not None
             else set()
         )
+        selected_media_ids: set[int] = set()
+        for part in str(selected or "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                mid = int(part)
+            except ValueError:
+                continue
+            if mid > 0:
+                selected_media_ids.add(mid)
+        # Cap restored selection to one oversized page (same as bulk-add).
+        if len(selected_media_ids) > max(BROWSE_PAGE_SIZES):
+            selected_media_ids = set(sorted(selected_media_ids)[: max(BROWSE_PAGE_SIZES)])
         favorite_filter = favorite or ""
         if not favorite_filter and search.favorite is True:
             favorite_filter = "yes"
@@ -986,6 +1111,7 @@ def create_app() -> FastAPI:
             flash_msg=msg,
             flash_added=added,
             flash_skipped=skipped,
+            selected_media_ids=selected_media_ids,
             timeline_nav=timeline_nav,
             timeline_groups=timeline_groups,
         )
@@ -1197,6 +1323,18 @@ def create_app() -> FastAPI:
         albums_available = [
             album for album in db.list_albums() if album.id not in member_ids
         ]
+        media_project_usage = db.studio_projects_for_media(item.id)
+        photo_color_payload = None
+        if item.kind == "photo":
+            photo_raw = db.get_image_adjust_json(item.path)
+            photo_parts = photo_color_parts(photo_raw)
+            photo_color_payload = {
+                "hsl": photo_parts.hsl.as_dict(),
+                "color_wheels": photo_parts.color_wheels.as_dict(),
+                "color": photo_parts.color_look.as_dict(),
+                "managed": photo_parts.managed,
+                "needs_server_preview": photo_color_needs_server_preview(photo_raw),
+            }
         return render(
             request,
             "detail.html",
@@ -1242,8 +1380,14 @@ def create_app() -> FastAPI:
             photo_look=(
                 db.get_photo_look_id(item.path) if item.kind == "photo" else ""
             ),
+            photo_color=photo_color_payload,
+            hsl_model=hsl_preview_model() if item.kind == "photo" else None,
+            color_wheels_model=(
+                color_wheels_preview_model() if item.kind == "photo" else None
+            ),
             media_albums=media_albums,
             albums_available=albums_available,
+            media_project_usage=media_project_usage,
         )
 
     def studio_gallery_cards() -> list[dict[str, Any]]:
@@ -1254,7 +1398,7 @@ def create_app() -> FastAPI:
             summary = summarize_studio_items(items)
             thumb_id: int | None = None
             for item in items:
-                if item.item_kind == "title_card" or item.source_media_id is None:
+                if item.item_kind in {"title_card", "collage"} or item.source_media_id is None:
                     continue
                 media = db.get_media(item.source_media_id)
                 if media is None or resolve_media_file(db, media) is None:
@@ -1290,13 +1434,12 @@ def create_app() -> FastAPI:
     async def studio_project_create(request: Request) -> RedirectResponse:
         """Create an empty project and open it. Never reuses another project."""
         title = get_translator(lang_from_request(request))("Your story")
-        project = db.create_studio_project(title)
-        db.set_open_studio_project_id(project.id)
+        create_project(db, title, open_created=True)
         return RedirectResponse(url="/studio", status_code=303)
 
     @app.post("/studio/projects/{project_id}/delete")
     async def studio_project_delete(project_id: int) -> RedirectResponse:
-        deleted = db.delete_studio_project(project_id)
+        deleted = delete_project(db, project_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="studio project not found")
         return RedirectResponse(url="/studio/projects", status_code=303)
@@ -1310,10 +1453,10 @@ def create_app() -> FastAPI:
         focus: str | None = None,
     ) -> Response:
         if project_id is not None:
-            target = db.get_studio_project(project_id)
-            if target is None:
-                raise HTTPException(status_code=404, detail="studio project not found")
-            db.set_open_studio_project_id(target.id)
+            try:
+                open_project(db, project_id)
+            except ProjectActionError:
+                raise HTTPException(status_code=404, detail="studio project not found") from None
             suffix = f"?msg={msg}" if msg else ""
             return RedirectResponse(url=f"/studio{suffix}", status_code=303)
 
@@ -1365,7 +1508,11 @@ def create_app() -> FastAPI:
                     available=it.available,
                     source_in_s=it.source_start,
                     source_out_s=it.source_end,
-                    card_duration_s=it.card_duration_s,
+                    card_duration_s=(
+                        it.collage_duration_s
+                        if it.kind == COLLAGE_KIND
+                        else it.card_duration_s
+                    ),
                     section_repeats=1,
                 )
                 seconds: float | None
@@ -1393,6 +1540,9 @@ def create_app() -> FastAPI:
                     display_title, display_subtitle = display_lines(
                         it.title_text, it.subtitle_text, lang
                     )
+                elif it.kind == COLLAGE_KIND:
+                    display_title = get_translator(lang)("Collage")
+                    display_subtitle = ""
                 elif it.available and it.media_id is not None:
                     media_row = db.get_media(it.media_id)
                     if media_row is not None:
@@ -1451,14 +1601,25 @@ def create_app() -> FastAPI:
                             it.card_duration_s
                             if it.kind == TITLE_CARD_KIND and it.card_duration_s is not None
                             else (
-                                it.photo_duration_s
-                                if it.kind == "photo" and it.photo_duration_s is not None
+                                it.collage_duration_s
+                                if it.kind == COLLAGE_KIND
+                                and it.collage_duration_s is not None
                                 else (
-                                    DEFAULT_PHOTO_DURATION_S
+                                    it.photo_duration_s
                                     if it.kind == "photo"
-                                    else seconds
+                                    and it.photo_duration_s is not None
+                                    else (
+                                        DEFAULT_PHOTO_DURATION_S
+                                        if it.kind == "photo"
+                                        else seconds
+                                    )
                                 )
                             )
+                        ),
+                        "collage_spec": (
+                            public_collage_spec(collage_spec_from_raw(it.collage_spec))
+                            if it.kind == COLLAGE_KIND and it.collage_spec
+                            else None
                         ),
                         "stream_url": stream_url,
                         "proxy_url": proxy_url,
@@ -1512,6 +1673,7 @@ def create_app() -> FastAPI:
                         "frame": frame_from_effect_settings(it.effect_settings).as_dict(),
                         "zoom_bar": stored_lane(it.effect_settings)["zoom_bar"],
                         "slow_bar": stored_lane(it.effect_settings)["slow_bar"],
+                        "speed_ramp": ramp_client_state(it.effect_settings),
                         "clip_audio": detached_audio_from_effect_settings(
                             it.effect_settings
                         ).as_dict(),
@@ -1549,6 +1711,11 @@ def create_app() -> FastAPI:
             _music_tracks_client_payload(project.id)
             if project is not None
             else {"tracks": []}
+        )
+        sfx_payload = (
+            _sfx_tracks_client_payload(project.id)
+            if project is not None
+            else {"clips": []}
         )
         studio_originals: list[dict[str, Any]] = []
         if project is not None:
@@ -1613,6 +1780,7 @@ def create_app() -> FastAPI:
             favorite_media=favorite_media,
             studio_originals=studio_originals,
             music_payload=music_payload,
+            sfx_payload=sfx_payload,
             can_undo=story_history["can_undo"],
             can_redo=story_history["can_redo"],
             flash_msg=msg,
@@ -1621,37 +1789,17 @@ def create_app() -> FastAPI:
             focus_field=focus,
         )
 
-    def _studio_project_json(project: Any) -> dict[str, Any]:
-        return {
-            "id": project.id,
-            "title": project.title,
-            "created_at": project.created_at,
-            "updated_at": project.updated_at,
-            "music_start_s": project.music_start_s,
-            "clip_count": getattr(project, "clip_count", 0),
-        }
-
     @app.get("/api/studio/projects")
     async def api_studio_projects_list() -> JSONResponse:
-        projects = db.list_studio_projects()
-        opened = db.get_open_studio_project()
-        return JSONResponse(
-            {
-                "ok": True,
-                "current_id": opened.id if opened is not None else None,
-                "projects": [_studio_project_json(p) for p in projects],
-            }
-        )
+        return JSONResponse({"ok": True, **read_projects(db, "project.list", {})})
 
     @app.post("/api/studio/projects/{project_id}/open")
     async def api_studio_project_open(project_id: int) -> JSONResponse:
-        project = db.get_studio_project(project_id)
-        if project is None:
-            raise HTTPException(status_code=404, detail="studio project not found")
-        db.set_open_studio_project_id(project.id)
-        return JSONResponse(
-            {"ok": True, "id": project.id, "title": project.title}
-        )
+        try:
+            project = open_project(db, project_id)
+        except ProjectActionError:
+            raise HTTPException(status_code=404, detail="studio project not found") from None
+        return JSONResponse({"ok": True, "id": project.id, "title": project.title})
 
     def _require_studio_project(project_id: int):
         project = db.get_studio_project(project_id)
@@ -1788,6 +1936,112 @@ def create_app() -> FastAPI:
             },
         )
 
+    @app.get("/api/studio/projects/{project_id}/sfx")
+    async def api_studio_sfx_get(project_id: int) -> JSONResponse:
+        _require_studio_project(project_id)
+        return JSONResponse({"ok": True, **_sfx_tracks_client_payload(project_id)})
+
+    @app.post("/api/studio/projects/{project_id}/sfx")
+    async def api_studio_sfx_post(project_id: int, request: Request) -> JSONResponse:
+        _require_studio_project(project_id)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        path = _music_path_from_payload(payload)
+        kwargs: dict[str, Any] = {}
+        for key in ("start_s", "source_in_s", "source_out_s", "volume", "fade_in_s", "fade_out_s"):
+            if key in payload:
+                try:
+                    kwargs[key] = float(payload[key])
+                except (TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=400, detail=f"{key} must be a number"
+                    ) from None
+        try:
+            with story_edit(db, project_id, group=_history_group(request)):
+                db.append_studio_sfx(project_id, str(path), **kwargs)
+        except ValueError as exc:
+            _raise_sfx_value_error(exc)
+        return JSONResponse({"ok": True, **_sfx_tracks_client_payload(project_id)})
+
+    @app.patch("/api/studio/projects/{project_id}/sfx/{clip_id}")
+    async def api_studio_sfx_patch(
+        project_id: int, clip_id: int, request: Request
+    ) -> JSONResponse:
+        _require_studio_project(project_id)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        kwargs: dict[str, Any] = {}
+        for key in ("start_s", "source_in_s", "source_out_s", "volume", "fade_in_s", "fade_out_s"):
+            if key in payload:
+                try:
+                    kwargs[key] = float(payload[key])
+                except (TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=400, detail=f"{key} must be a number"
+                    ) from None
+        if "path" in payload:
+            kwargs["file_path"] = str(_music_path_from_payload(payload))
+        try:
+            with story_edit(db, project_id, group=_history_group(request)):
+                db.patch_studio_sfx_clip(project_id, clip_id, **kwargs)
+        except ValueError as exc:
+            _raise_sfx_value_error(exc)
+        return JSONResponse({"ok": True, **_sfx_tracks_client_payload(project_id)})
+
+    @app.delete("/api/studio/projects/{project_id}/sfx/{clip_id}")
+    async def api_studio_sfx_delete(project_id: int, clip_id: int, request: Request) -> JSONResponse:
+        _require_studio_project(project_id)
+        with story_edit(db, project_id, group=_history_group(request)):
+            deleted = db.delete_studio_sfx_clip(project_id, clip_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="studio sfx not found")
+        return JSONResponse({"ok": True, **_sfx_tracks_client_payload(project_id)})
+
+    @app.get("/api/studio/projects/{project_id}/sfx/{clip_id}/stream")
+    async def api_studio_sfx_stream(project_id: int, clip_id: int) -> Response:
+        _require_studio_project(project_id)
+        clip = db.get_studio_sfx_clip(project_id, clip_id)
+        if clip is None:
+            raise HTTPException(status_code=404, detail="sfx_missing")
+        path = Path(clip.file_path)
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="sfx_missing")
+        media_type = MIME_BY_SUFFIX.get(path.suffix.lower(), "application/octet-stream")
+        return FileResponse(
+            path,
+            media_type=media_type,
+            content_disposition_type="inline",
+            headers={
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/studio/projects/{project_id}/sfx/{clip_id}/waveform")
+    async def api_studio_sfx_waveform(project_id: int, clip_id: int) -> JSONResponse:
+        _require_studio_project(project_id)
+        clip = db.get_studio_sfx_clip(project_id, clip_id)
+        if clip is None:
+            raise HTTPException(status_code=404, detail="sfx_missing")
+        from orga_drone.studio_sfx_waveform import load_sfx_waveform, waveform_cache_dir
+
+        waveform = load_sfx_waveform(
+            Path(clip.file_path),
+            waveform_cache_dir(settings.data_dir),
+        )
+        return JSONResponse(
+            {"ok": True, **waveform.as_dict()},
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.patch("/api/studio/projects/{project_id}")
     async def api_studio_project_update(
         project_id: int,
@@ -1805,7 +2059,7 @@ def create_app() -> FastAPI:
         if not isinstance(raw_title, str):
             raise HTTPException(status_code=400, detail="title must be a string")
         try:
-            project = db.set_studio_project_title(project_id, raw_title)
+            project = rename_project(db, project_id, raw_title)
         except ValueError as exc:
             msg = str(exc)
             if "not found" in msg:
@@ -1833,8 +2087,8 @@ def create_app() -> FastAPI:
         raw_title = payload.get("title", "Your story")
         if raw_title is not None and not isinstance(raw_title, str):
             raise HTTPException(status_code=400, detail="title must be a string")
-        project = db.create_studio_project(
-            raw_title if isinstance(raw_title, str) else "Your story"
+        project = create_project(
+            db, raw_title if isinstance(raw_title, str) else "Your story"
         )
         return JSONResponse(
             {
@@ -1850,7 +2104,7 @@ def create_app() -> FastAPI:
     @app.delete("/api/studio/projects/{project_id}")
     async def api_studio_project_delete(project_id: int) -> JSONResponse:
         """Delete a project and its clips. Never deletes media assets."""
-        deleted = db.delete_studio_project(project_id)
+        deleted = delete_project(db, project_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="studio project not found")
         return JSONResponse({"ok": True, "deleted": True})
@@ -1874,10 +2128,10 @@ def create_app() -> FastAPI:
         if open_project is None:
             raise HTTPException(status_code=400, detail="no studio project open")
         try:
-            with story_edit(db, open_project.id, group=_history_group(request)):
-                ordered = db.reorder_studio_items(
-                    [int(x) for x in raw_ids], project_id=open_project.id
-                )
+            with transactional_story_edit(db, open_project.id, group=_history_group(request)) as conn:
+                apply_timeline(db, open_project.id, None, "timeline.reorder",
+                               {"ordered_ids": raw_ids}, connection=conn)
+                ordered = list(raw_ids)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         items = db.list_studio_items(open_project.id)
@@ -1910,6 +2164,611 @@ def create_app() -> FastAPI:
                 "summary": summary.as_dict(),
             }
         )
+
+    @app.post("/api/studio/collages")
+    async def api_studio_add_collage(request: Request) -> JSONResponse:
+        open_project = db.resolve_studio_page_project()
+        if open_project is None:
+            raise HTTPException(status_code=400, detail="no studio project open")
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        preset = payload.get("preset")
+        if preset is not None and not isinstance(preset, str):
+            raise HTTPException(status_code=400, detail="preset must be a string")
+        try:
+            with story_edit(db, open_project.id, group=_history_group(request)):
+                clip = db.add_studio_collage(
+                    open_project.id,
+                    preset=preset,
+                    collage_spec=payload.get("spec"),
+                    collage_duration_s=(
+                        float(payload["duration_s"])
+                        if isinstance(payload.get("duration_s"), (int, float))
+                        and not isinstance(payload.get("duration_s"), bool)
+                        else None
+                    ),
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        items = db.list_studio_items(open_project.id)
+        summary = _studio_summary(open_project.id, items)
+        return JSONResponse(
+            {
+                "ok": True,
+                "id": clip.id,
+                "duration_s": clip.collage_duration_s,
+                "collage_spec": (
+                    public_collage_spec(collage_spec_from_raw(clip.collage_spec))
+                    if clip.collage_spec
+                    else None
+                ),
+                "summary": summary.as_dict(),
+            }
+        )
+
+    @app.patch("/api/studio/{studio_item_id}/collage")
+    async def api_studio_patch_collage(
+        studio_item_id: int,
+        request: Request,
+    ) -> JSONResponse:
+        from orga_drone.studio_collage import (
+            add_band,
+            apply_preset_preserving_media,
+            assign_leaf_media,
+            duration_for_video_assign,
+            iter_leaves,
+            normalize_spec,
+            remove_leaf,
+            set_split_ratio,
+            split_leaf,
+            split_leaf_times,
+        )
+        from orga_drone.studio_collage_still import resolve_leaf_video_duration_s
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+        def _load_clip() -> Any:
+            for item in db.list_studio_items(_clip_project_id(studio_item_id)):
+                if item.id == studio_item_id:
+                    if item.item_kind != "collage":
+                        raise HTTPException(status_code=400, detail="not a collage")
+                    return item
+            raise HTTPException(status_code=404, detail="studio item not found")
+
+        def _leaf_media(spec: dict[str, Any], leaf_id: str) -> Any:
+            return next(
+                (
+                    leaf.get("media")
+                    for leaf in iter_leaves(spec["root"])
+                    if leaf["id"] == leaf_id
+                ),
+                None,
+            )
+
+        def _assignment_conflict() -> HTTPException:
+            translate = get_translator(lang_from_request(request))
+            return HTTPException(
+                status_code=409,
+                detail=translate("Collage media changed while reading video metadata. Try again."),
+            )
+
+        def _video_source(media: dict[str, Any]) -> tuple[Any, ...]:
+            return tuple(
+                media.get(key) for key in ("source", "media_id", "identity_key", "path")
+            )
+
+        def _assign_media(
+            spec: dict[str, Any], leaf_id: str, media: Any
+        ) -> dict[str, Any]:
+            if isinstance(media, dict) and media.get("source") == "external":
+                media = dict(media)
+                media.pop("has_path", None)
+                if not media.get("path"):
+                    prior_by_key = {
+                        str(leaf.get("media", {}).get("source_key") or ""): leaf.get(
+                            "media"
+                        )
+                        for leaf in iter_leaves(spec["root"])
+                        if isinstance(leaf.get("media"), dict)
+                    }
+                    prior_by_id = {
+                        str(leaf["id"]): leaf.get("media")
+                        for leaf in iter_leaves(spec["root"])
+                    }
+                    key = str(media.get("source_key") or "").strip()
+                    prior = prior_by_key.get(key) if key else None
+                    if not isinstance(prior, dict):
+                        prior = prior_by_id.get(leaf_id)
+                    if isinstance(prior, dict) and prior.get("path"):
+                        media["path"] = prior["path"]
+                        if prior.get("source_key") and not media.get("source_key"):
+                            media["source_key"] = prior["source_key"]
+            return assign_leaf_media(spec, leaf_id, media)
+
+        kwargs: dict[str, Any] = {}
+        if "duration_s" in payload:
+            raw = payload.get("duration_s")
+            if not isinstance(raw, (int, float)) or isinstance(raw, bool):
+                raise HTTPException(status_code=400, detail="duration_s must be a number")
+            kwargs["collage_duration_s"] = float(raw)
+
+        if "spec" in payload:
+            kwargs["collage_spec"] = payload.get("spec")
+        elif "preset" in payload:
+            if not isinstance(payload.get("preset"), str):
+                raise HTTPException(status_code=400, detail="preset must be a string")
+            try:
+                current = _load_clip()
+                current_spec = collage_spec_from_raw(current.collage_spec)
+                kwargs["collage_spec"] = apply_preset_preserving_media(
+                    current_spec, str(payload["preset"])
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elif payload.get("op") is not None:
+            op = payload.get("op")
+            if not isinstance(op, str):
+                raise HTTPException(status_code=400, detail="op must be a string")
+            current = _load_clip()
+            try:
+                spec = collage_spec_from_raw(current.collage_spec)
+                if op == "set_ratio":
+                    split_id = payload.get("split_id")
+                    ratio = payload.get("ratio")
+                    if not isinstance(split_id, str):
+                        raise ValueError("split_id must be a string")
+                    if not isinstance(ratio, (int, float)) or isinstance(ratio, bool):
+                        raise ValueError("ratio must be a number")
+                    kwargs["collage_spec"] = set_split_ratio(spec, split_id, float(ratio))
+                elif op == "split":
+                    leaf_id = payload.get("leaf_id")
+                    direction = payload.get("dir") or payload.get("direction")
+                    if not isinstance(leaf_id, str) or not isinstance(direction, str):
+                        raise ValueError("leaf_id and dir are required")
+                    times_raw = payload.get("times", 1)
+                    if isinstance(times_raw, bool) or not isinstance(times_raw, (int, float)):
+                        raise ValueError("times must be a number")
+                    times = max(1, int(times_raw))
+                    if times <= 1:
+                        kwargs["collage_spec"] = split_leaf(
+                            spec, leaf_id, direction=direction
+                        )
+                    else:
+                        kwargs["collage_spec"] = split_leaf_times(
+                            spec, leaf_id, direction=direction, times=times
+                        )
+                elif op == "add_band":
+                    edge = payload.get("edge")
+                    cells_raw = payload.get("cells", 1)
+                    if not isinstance(edge, str):
+                        raise ValueError("edge must be a string")
+                    if isinstance(cells_raw, bool) or not isinstance(
+                        cells_raw, (int, float)
+                    ):
+                        raise ValueError("cells must be a number")
+                    _LOG.info(
+                        "collage add_band studio=%s edge=%s cells=%s",
+                        studio_item_id,
+                        edge,
+                        int(cells_raw),
+                    )
+                    kwargs["collage_spec"] = add_band(
+                        spec, edge=edge, cells=int(cells_raw)
+                    )
+                elif op == "remove_leaf":
+                    leaf_id = payload.get("leaf_id")
+                    if not isinstance(leaf_id, str):
+                        raise ValueError("leaf_id must be a string")
+                    kwargs["collage_spec"] = remove_leaf(spec, leaf_id)
+                elif op == "assign_media":
+                    leaf_id = payload.get("leaf_id")
+                    media = payload.get("media")
+                    if not isinstance(leaf_id, str):
+                        raise ValueError("leaf_id must be a string")
+                    if isinstance(media, dict):
+                        _LOG.info(
+                            "collage assign_media studio=%s leaf=%s zoom=%s pan=(%s,%s) fit=%s",
+                            studio_item_id,
+                            leaf_id,
+                            media.get("zoom"),
+                            media.get("pan_x"),
+                            media.get("pan_y"),
+                            media.get("fit"),
+                        )
+                    next_spec = _assign_media(spec, leaf_id, media)
+                    assigned_media = _leaf_media(next_spec, leaf_id)
+                    if (
+                        isinstance(assigned_media, dict)
+                        and assigned_media.get("kind") == "video"
+                    ):
+                        video_dur = await asyncio.to_thread(
+                            resolve_leaf_video_duration_s, db, assigned_media
+                        )
+                        latest = _load_clip()
+                        if latest.collage_spec != current.collage_spec:
+                            latest_spec = collage_spec_from_raw(latest.collage_spec)
+                            if _leaf_media(latest_spec, leaf_id) != _leaf_media(spec, leaf_id):
+                                raise _assignment_conflict()
+                            next_spec = _assign_media(latest_spec, leaf_id, media)
+                            rebased_media = _leaf_media(next_spec, leaf_id)
+                            # A redacted path can also depend on a different cell's source key.
+                            if (
+                                not isinstance(rebased_media, dict)
+                                or _video_source(rebased_media) != _video_source(assigned_media)
+                            ):
+                                raise _assignment_conflict()
+                        next_dur = duration_for_video_assign(
+                            latest.collage_duration_s, video_dur
+                        )
+                        if next_dur is not None:
+                            kwargs["collage_duration_s"] = next_dur
+                    kwargs["collage_spec"] = next_spec
+                else:
+                    raise ValueError(f"unknown collage op: {op}")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if any(key in payload for key in ("gap_px", "aspect", "background")):
+            current = _load_clip()
+            if "collage_spec" in kwargs and isinstance(kwargs["collage_spec"], dict):
+                spec = normalize_spec(kwargs["collage_spec"])
+            elif "collage_spec" in kwargs:
+                spec = collage_spec_from_raw(kwargs["collage_spec"])
+            else:
+                spec = collage_spec_from_raw(current.collage_spec)
+            if "gap_px" in payload:
+                spec["gap_px"] = payload.get("gap_px")
+            if "aspect" in payload:
+                spec["aspect"] = payload.get("aspect")
+            if "background" in payload:
+                spec["background"] = payload.get("background")
+            kwargs["collage_spec"] = spec
+
+        if not kwargs:
+            raise HTTPException(status_code=400, detail="no collage fields to update")
+        try:
+            with story_edit(
+                db, _clip_project_id(studio_item_id), group=_history_group(request)
+            ):
+                clip = db.update_studio_collage(studio_item_id, **kwargs)
+        except ValueError as exc:
+            msg = str(exc)
+            if "not found" in msg:
+                raise HTTPException(status_code=404, detail=msg) from exc
+            raise HTTPException(status_code=400, detail=msg) from exc
+        items = db.list_studio_items(clip.project_id)
+        summary = _studio_summary(clip.project_id, items)
+        return JSONResponse(
+            {
+                "ok": True,
+                "id": clip.id,
+                "duration_s": clip.collage_duration_s,
+                "collage_spec": (
+                    public_collage_spec(collage_spec_from_raw(clip.collage_spec))
+                    if clip.collage_spec
+                    else None
+                ),
+                "summary": summary.as_dict(),
+            }
+        )
+
+    @app.get("/api/studio/{studio_item_id}/collage/leaves/{leaf_id}/stream")
+    async def api_studio_collage_leaf_stream(
+        studio_item_id: int,
+        leaf_id: str,
+    ) -> FileResponse:
+        """Stream one collage leaf file (library or external). Paths stay server-side."""
+        from orga_drone.studio_collage import iter_leaves
+        from orga_drone.studio_collage_still import resolve_leaf_source
+
+        project_id = _clip_project_id(studio_item_id)
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        clip = next(
+            (item for item in db.list_studio_items(project_id) if item.id == studio_item_id),
+            None,
+        )
+        if clip is None or clip.item_kind != "collage" or not clip.collage_spec:
+            raise HTTPException(status_code=404, detail="Collage not found")
+        spec = collage_spec_from_raw(clip.collage_spec)
+        leaf = next(
+            (node for node in iter_leaves(spec["root"]) if str(node["id"]) == str(leaf_id)),
+            None,
+        )
+        if leaf is None:
+            raise HTTPException(status_code=404, detail="Collage cell not found")
+        media = leaf.get("media")
+        if not isinstance(media, dict):
+            raise HTTPException(status_code=404, detail="Collage cell has no media")
+        path = resolve_leaf_source(db, media)
+        if path is None or not path.is_file():
+            raise HTTPException(status_code=404, detail="Collage media missing")
+        return file_response(path)
+
+    @app.get("/api/studio/{studio_item_id}/collage/leaves/{leaf_id}/preview-frame")
+    async def api_studio_collage_leaf_preview_frame(
+        studio_item_id: int,
+        leaf_id: str,
+        t_s: float = Query(0.0),
+    ) -> Response:
+        """Graded full-source JPEG for one collage leaf (framing dialog Looks preview)."""
+        from orga_drone.export.studio_encoder import StudioExportError
+        from orga_drone.studio_collage import CollageSpecError
+        from orga_drone.studio_collage_still import render_collage_leaf_source_preview
+        from orga_drone.studio_lut import LutMissingError
+        from orga_drone.studio_preview_frame import PreviewFrameError
+
+        project_id = _clip_project_id(studio_item_id)
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        clip = next(
+            (item for item in db.list_studio_items(project_id) if item.id == studio_item_id),
+            None,
+        )
+        if clip is None or clip.item_kind != "collage" or not clip.collage_spec:
+            raise HTTPException(status_code=404, detail="Collage not found")
+        spec = collage_spec_from_raw(clip.collage_spec)
+        local = quantize_preview_time(float(t_s) if t_s == t_s else 0.0)
+        try:
+            jpeg = await asyncio.to_thread(
+                render_collage_leaf_source_preview,
+                db,
+                spec,
+                leaf_id,
+                t_s=local,
+            )
+        except LutMissingError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="A LUT file is missing. Choose the .cube again, or clear the look.",
+            ) from exc
+        except (StudioExportError, PreviewFrameError, CollageSpecError) as exc:
+            msg = str(exc) or "Could not build collage cell preview."
+            status = 404 if "not found" in msg.lower() or "missing" in msg.lower() else 409
+            raise HTTPException(status_code=status, detail=msg) from exc
+        return FileResponse(
+            jpeg,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Orga-Preview-Still": "1",
+                "X-Orga-Collage-Leaf": str(leaf_id),
+                "X-Orga-Preview-Time-S": f"{local:.3f}",
+            },
+        )
+
+    from orga_drone.studio_collage_still import CollageStillPreviewCoordinator
+
+    collage_still_preview_gate = CollageStillPreviewCoordinator()
+
+    def _load_collage_spec_for_still(studio_item_id: int) -> tuple[Any, dict[str, Any]]:
+        project_id = _clip_project_id(studio_item_id)
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        clip = next(
+            (item for item in db.list_studio_items(project_id) if item.id == studio_item_id),
+            None,
+        )
+        if clip is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        if clip.item_kind != "collage":
+            raise HTTPException(status_code=400, detail="not a collage")
+        if not clip.collage_spec:
+            raise HTTPException(status_code=400, detail="collage has no layout")
+        return clip, collage_spec_from_raw(clip.collage_spec)
+
+    @app.post("/api/studio/{studio_item_id}/collage/preview")
+    async def api_studio_collage_preview(
+        studio_item_id: int,
+        request: Request,
+    ) -> Response:
+        from orga_drone.export.studio_encoder import ExportCancelled, StudioExportError
+        from orga_drone.studio_collage_still import (
+            PREVIEW_LONG_EDGE,
+            render_collage_preview_png,
+        )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        t_s = 0.0
+        long_edge = PREVIEW_LONG_EDGE
+        if isinstance(payload, dict):
+            raw_t = payload.get("t_s", 0.0)
+            if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool):
+                t_s = float(raw_t)
+            raw_edge = payload.get("long_edge")
+            if isinstance(raw_edge, (int, float)) and not isinstance(raw_edge, bool):
+                long_edge = max(64, min(PREVIEW_LONG_EDGE, int(raw_edge)))
+        translate = get_translator(lang_from_request(request))
+        _clip, spec = _load_collage_spec_for_still(studio_item_id)
+        _LOG.info(
+            "collage preview studio=%s t_s=%.3f long_edge=%s",
+            studio_item_id,
+            t_s,
+            long_edge,
+        )
+        my_seq, cancel_event = collage_still_preview_gate.claim()
+        async with collage_still_preview_gate.lock:
+            if not collage_still_preview_gate.is_current(my_seq):
+                collage_still_preview_gate.release(cancel_event)
+                return Response(status_code=409)
+            try:
+                data = await asyncio.to_thread(
+                    render_collage_preview_png,
+                    db,
+                    spec,
+                    long_edge=long_edge,
+                    t_s=t_s,
+                    cancel_event=cancel_event,
+                )
+            except ExportCancelled:
+                return Response(status_code=409)
+            except StudioExportError as exc:
+                raise _media_export_error(exc, translate) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail=translate(str(exc) or "Could not build collage preview.")
+                ) from exc
+            finally:
+                collage_still_preview_gate.release(cancel_event)
+        return Response(content=data, media_type="image/png")
+
+    @app.post("/api/studio/{studio_item_id}/still/export")
+    async def api_studio_photo_still_export(
+        studio_item_id: int,
+        request: Request,
+    ) -> JSONResponse:
+        """Full-resolution JPG/PNG of one photo clip, including spatial grades (#499)."""
+        from orga_drone.export.studio_encoder import StudioExportError
+        from orga_drone.studio_clip_still import export_studio_photo_clip_still
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        output_path = payload.get("output_path")
+        if not isinstance(output_path, str) or not output_path.strip():
+            raise HTTPException(status_code=400, detail="output_path is required")
+        translate = get_translator(lang_from_request(request))
+        preset = payload.get("preset") or "best"
+        if not isinstance(preset, str):
+            raise HTTPException(status_code=400, detail="preset must be a string")
+        still_format = payload.get("format") or payload.get("still_format") or "jpeg"
+        if still_format is not None and not isinstance(still_format, str):
+            raise HTTPException(status_code=400, detail="format must be a string")
+
+        def _work(
+            on_progress: Callable[..., None],
+            cancel_event: threading.Event | None,
+        ) -> Path:
+            def _map_progress(fraction: float) -> None:
+                on_progress(
+                    {
+                        "phase": "preparing",
+                        "clip_index": 1,
+                        "clip_total": 1,
+                        "percent": int(round(max(0.0, min(1.0, float(fraction))) * 100)),
+                    }
+                )
+
+            return export_studio_photo_clip_still(
+                db,
+                studio_item_id,
+                Path(output_path),
+                preset=preset,
+                still_format=still_format,
+                cancel_event=cancel_event,
+                on_progress=_map_progress,
+            )
+
+        try:
+            # Validate clip kind early so the job store is not opened for videos.
+            from orga_drone.studio_clip_still import inspect_studio_photo_clip_still
+
+            inspect_studio_photo_clip_still(
+                db, studio_item_id, preset=preset, still_format=still_format
+            )
+        except StudioExportError as exc:
+            raise _media_export_error(exc, translate) from exc
+        return _begin_export_job(_work, translate)
+
+    @app.get("/api/studio/{studio_item_id}/still/export/options")
+    async def api_studio_photo_still_export_options(
+        studio_item_id: int,
+        request: Request,
+    ) -> JSONResponse:
+        from orga_drone.export.studio_encoder import StudioExportError
+        from orga_drone.studio_clip_still import inspect_studio_photo_clip_still
+
+        translate = get_translator(lang_from_request(request))
+        fmt = request.query_params.get("format") or "jpeg"
+        try:
+            payload = await asyncio.to_thread(
+                inspect_studio_photo_clip_still,
+                db,
+                studio_item_id,
+                preset="best",
+                still_format=fmt,
+            )
+        except StudioExportError as exc:
+            raise _media_export_error(exc, translate) from exc
+        return JSONResponse(payload)
+
+    @app.post("/api/studio/{studio_item_id}/collage/export")
+    async def api_studio_collage_export(
+        studio_item_id: int,
+        request: Request,
+    ) -> JSONResponse:
+        from orga_drone.export.studio_encoder import StudioExportError
+        from orga_drone.studio_collage_still import (
+            EXPORT_LONG_EDGE,
+            MAX_EDGE,
+            export_collage_still,
+            inspect_collage_still,
+            normalize_still_format,
+        )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        output_path = payload.get("output_path")
+        if not isinstance(output_path, str) or not output_path.strip():
+            raise HTTPException(status_code=400, detail="output_path is required")
+        translate = get_translator(lang_from_request(request))
+        _clip, spec = _load_collage_spec_for_still(studio_item_id)
+        try:
+            fmt = normalize_still_format(payload.get("format", "png"))
+            t_s = 0.0
+            raw_t = payload.get("t_s", 0.0)
+            if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool):
+                t_s = float(raw_t)
+            long_edge = EXPORT_LONG_EDGE
+            raw_edge = payload.get("long_edge")
+            if isinstance(raw_edge, (int, float)) and not isinstance(raw_edge, bool):
+                long_edge = max(64, min(MAX_EDGE, int(raw_edge)))
+            inspect = await asyncio.to_thread(
+                inspect_collage_still, db, spec, long_edge=long_edge, fmt=fmt
+            )
+            if not inspect.get("ok"):
+                raise StudioExportError(str(inspect.get("error") or "Could not export collage."))
+        except StudioExportError as exc:
+            raise _media_export_error(exc, translate) from exc
+
+        def _work(
+            on_progress: Callable[..., None],
+            cancel_event: threading.Event | None,
+        ) -> Path:
+            return export_collage_still(
+                db,
+                spec,
+                Path(output_path),
+                fmt=fmt,
+                long_edge=long_edge,
+                t_s=t_s,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+            )
+
+        return _begin_export_job(_work, translate)
+
 
     @app.patch("/api/studio/{studio_item_id}/title-card")
     async def api_studio_patch_title_card(
@@ -2018,6 +2877,20 @@ def create_app() -> FastAPI:
             }
         )
 
+    def _collage_leaf_id(payload: dict[str, Any]) -> str | None:
+        raw = payload.get("leaf_id")
+        if raw is None or raw == "":
+            return None
+        if not isinstance(raw, str):
+            raise HTTPException(status_code=400, detail="leaf_id must be a string")
+        return raw
+
+    def _leaf_grade_blob(item: Any, leaf_id: str) -> str:
+        from orga_drone.studio_collage_grade import grade_blob, leaf_grade_from_clip_raw
+
+        grade = leaf_grade_from_clip_raw(item.collage_spec, leaf_id)
+        return grade_blob({"grade": grade} if grade else None)
+
     @app.patch("/api/studio/{studio_item_id}/image")
     async def api_studio_image(
         studio_item_id: int,
@@ -2032,20 +2905,532 @@ def create_app() -> FastAPI:
                 status_code=400, detail="JSON body must include an image adjustment"
             )
         try:
+            leaf_id = _collage_leaf_id(payload)
+            body = {k: v for k, v in payload.items() if k != "leaf_id"}
             with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
-                item = db.set_studio_image_adjust(studio_item_id, payload)
+                if leaf_id:
+                    item = db.set_studio_collage_leaf_grade(
+                        studio_item_id, leaf_id, section="image", payload=body
+                    )
+                    image = image_adjust_from_effect_settings(
+                        _leaf_grade_blob(item, leaf_id)
+                    )
+                else:
+                    item = db.set_studio_image_adjust(studio_item_id, body)
+                    image = image_adjust_from_effect_settings(item.effect_settings)
+        except Exception as exc:  # noqa: BLE001 - map GradeError / ValueError
+            raise _grade_http_error(exc) from exc
+        payload_out: dict[str, Any] = {
+            "ok": True,
+            "id": item.id,
+            "leaf_id": leaf_id,
+            "image": image.as_dict(),
+        }
+        if leaf_id and getattr(item, "collage_spec", None):
+            from orga_drone.studio_collage import (
+                collage_spec_from_raw,
+                public_collage_spec,
+            )
+
+            payload_out["collage_spec"] = public_collage_spec(
+                collage_spec_from_raw(item.collage_spec)
+            )
+        return JSONResponse(payload_out)
+
+    def _grade_http_error(exc: Exception) -> HTTPException:
+        from orga_drone.studio_grade_contract import GradeError
+
+        if isinstance(exc, GradeError):
+            status = 409 if exc.code in {"CANONICAL_GUARD", "STALE_REVISION"} else 400
+            return HTTPException(
+                status_code=status,
+                detail={"code": exc.code, "path": exc.path, "message": exc.message},
+            )
+        msg = str(exc)
+        if "not found" in msg:
+            return HTTPException(status_code=404, detail=msg)
+        return HTTPException(status_code=400, detail=msg)
+
+    @app.get("/api/studio/{studio_item_id}/grade")
+    async def api_studio_grade_get(studio_item_id: int) -> JSONResponse:
+        from orga_drone.studio_grade_bridge import grade_capability_report
+        from orga_drone.studio_grade_model import read_grade
+
+        try:
+            project_id = _clip_project_id(studio_item_id)
         except ValueError as exc:
-            msg = str(exc)
-            if "not found" in msg:
-                raise HTTPException(status_code=404, detail=msg) from exc
-            raise HTTPException(status_code=400, detail=msg) from exc
-        image = image_adjust_from_effect_settings(item.effect_settings)
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        items = {item.id: item for item in db.list_studio_items(project_id)}
+        item = items.get(studio_item_id)
+        if item is None:
+            raise HTTPException(status_code=404, detail="studio item not found")
+        model = read_grade(item.effect_settings)
         return JSONResponse(
             {
                 "ok": True,
                 "id": item.id,
-                "image": image.as_dict(),
+                "project_id": project_id,
+                "authority": model.authority,
+                "evaluator": model.evaluator,
+                "revision": model.revision,
+                "grade": model.grade,
+                "descriptors": model.descriptors,
+                "capabilities": grade_capability_report(model),
             }
+        )
+
+    @app.post("/api/studio/{studio_item_id}/grade/wrap")
+    async def api_studio_grade_wrap(
+        studio_item_id: int, request: Request
+    ) -> JSONResponse:
+        from orga_drone.studio_grade_model import read_grade
+
+        try:
+            with story_edit(
+                db, _clip_project_id(studio_item_id), group=_history_group(request)
+            ):
+                item = db.wrap_studio_grade(studio_item_id)
+        except Exception as exc:  # noqa: BLE001 - map typed grade errors
+            raise _grade_http_error(exc) from exc
+        model = read_grade(item.effect_settings)
+        return JSONResponse(
+            {
+                "ok": True,
+                "id": item.id,
+                "authority": model.authority,
+                "evaluator": model.evaluator,
+                "revision": model.revision,
+                "grade": model.grade,
+            }
+        )
+
+    @app.put("/api/studio/{studio_item_id}/grade")
+    async def api_studio_grade_put(
+        studio_item_id: int, request: Request
+    ) -> JSONResponse:
+        from orga_drone.studio_grade_model import read_grade
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict) or "grade" not in payload:
+            raise HTTPException(
+                status_code=400, detail="JSON body must include grade and expected_revision"
+            )
+        if "expected_revision" not in payload:
+            raise HTTPException(status_code=400, detail="expected_revision is required")
+        try:
+            expected = int(payload["expected_revision"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail="expected_revision must be an integer"
+            ) from exc
+        # Clients may send only grade + expected_revision. Opaque root fields
+        # (overlays, masks, audio, …) are preserved by publish_grade_document.
+        document: dict[str, object] = {"grade": payload["grade"]}
+        for key, value in payload.items():
+            if key not in {"grade", "expected_revision"}:
+                document[key] = value
+        project_id = _clip_project_id(studio_item_id)
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="studio item not found")
+        try:
+            with transactional_story_edit(
+                db, project_id, group=_history_group(request)
+            ) as conn:
+                item = db.set_studio_canonical_grade(
+                    studio_item_id,
+                    document,
+                    expected_revision=expected,
+                    connection=conn,
+                )
+        except Exception as exc:  # noqa: BLE001 - map typed grade errors
+            raise _grade_http_error(exc) from exc
+        model = read_grade(item.effect_settings)
+        return JSONResponse(
+            {
+                "ok": True,
+                "id": item.id,
+                "authority": model.authority,
+                "evaluator": model.evaluator,
+                "revision": model.revision,
+                "grade": model.grade,
+            }
+        )
+
+    @app.post("/api/studio/{studio_item_id}/grade/command")
+    async def api_studio_grade_command(
+        studio_item_id: int, request: Request
+    ) -> JSONResponse:
+        """Apply one shared bounded grade command (#363).
+
+        Same validate_patch + publish path as Control API ``clip.grade.command``.
+        """
+        from orga_drone.studio_grade_bridge import propose_grade_command
+        from orga_drone.studio_grade_model import read_grade
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="JSON body required")
+        project_id = _clip_project_id(studio_item_id)
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="studio item not found")
+        if "expected_revision" not in payload or "type" not in payload:
+            raise HTTPException(
+                status_code=400,
+                detail="type and expected_revision are required",
+            )
+        try:
+            expected = int(payload["expected_revision"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail="expected_revision must be an integer"
+            ) from exc
+        current = next(
+            (
+                entry
+                for entry in db.list_studio_items(project_id)
+                if entry.id == studio_item_id
+            ),
+            None,
+        )
+        if current is None:
+            raise HTTPException(status_code=404, detail="studio item not found")
+        command = {
+            "type": payload["type"],
+            "project_id": int(project_id),
+            "clip_id": int(studio_item_id),
+            "expected_revision": expected,
+            "params": payload.get("params") or {},
+        }
+        try:
+            proposed = propose_grade_command(
+                current.effect_settings,
+                command,
+                expected_revision=expected,
+            )
+            with transactional_story_edit(
+                db, project_id, group=_history_group(request)
+            ) as conn:
+                item = db.set_studio_canonical_grade(
+                    studio_item_id,
+                    proposed.proposed.to_dict(),
+                    expected_revision=expected,
+                    connection=conn,
+                )
+        except Exception as exc:  # noqa: BLE001 - map typed grade errors
+            raise _grade_http_error(exc) from exc
+        model = read_grade(item.effect_settings)
+        return JSONResponse(
+            {
+                "ok": True,
+                "id": item.id,
+                "authority": model.authority,
+                "evaluator": model.evaluator,
+                "revision": model.revision,
+                "grade": model.grade,
+                "changed": proposed.changed,
+            }
+        )
+
+    @app.post("/api/studio/{studio_item_id}/grade/convert-managed")
+    async def api_studio_grade_convert_managed(
+        studio_item_id: int, request: Request
+    ) -> JSONResponse:
+        from orga_drone.studio_grade_model import read_grade
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        acknowledged = bool(payload.get("acknowledge_appearance_change"))
+        try:
+            with story_edit(
+                db, _clip_project_id(studio_item_id), group=_history_group(request)
+            ):
+                item = db.convert_studio_grade_managed(
+                    studio_item_id,
+                    acknowledge_appearance_change=acknowledged,
+                )
+        except Exception as exc:  # noqa: BLE001 - map typed grade errors
+            raise _grade_http_error(exc) from exc
+        model = read_grade(item.effect_settings)
+        return JSONResponse(
+            {
+                "ok": True,
+                "id": item.id,
+                "authority": model.authority,
+                "evaluator": model.evaluator,
+                "revision": model.revision,
+                "grade": model.grade,
+            }
+        )
+
+    @app.post("/api/studio/{studio_item_id}/grade/eyedropper")
+    async def api_studio_grade_eyedropper(
+        studio_item_id: int, request: Request
+    ) -> JSONResponse:
+        """Sample a preview still. Never mutates the grade (#357)."""
+        from orga_drone.studio_grade_model import read_grade
+        from orga_drone.studio_managed_apply import (
+            ManagedApplyError,
+            grade_is_managed_sdr,
+            require_managed_executable,
+        )
+        from orga_drone.studio_managed_eyedropper import (
+            ManagedEyedropperError,
+            build_eyedropper_payload,
+            sample_preview_jpeg,
+        )
+        from orga_drone.studio_preview_frame import (
+            PreviewFrameError,
+            PreviewFrameRequest,
+            quantize_preview_time,
+            render_preview_frame,
+        )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        raw_u = payload.get("u")
+        raw_v = payload.get("v")
+        if raw_u is None or raw_v is None:
+            raise HTTPException(status_code=400, detail="u and v are required")
+        try:
+            u = float(raw_u)
+            v = float(raw_v)
+            t_s = float(payload["t_s"]) if payload.get("t_s") is not None else 0.0
+            neighborhood = (
+                float(payload["neighborhood"])
+                if payload.get("neighborhood") is not None
+                else 0.01
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400, detail="u, v, t_s and neighborhood must be numbers"
+            ) from exc
+        if u != u or v != v or t_s != t_s or neighborhood != neighborhood:
+            raise HTTPException(status_code=400, detail="u, v, t_s and neighborhood must be finite")
+        domain = "srgb"
+        expected_revision = payload.get("expected_revision")
+        try:
+            project_id = _clip_project_id(studio_item_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        clip = next(
+            (item for item in db.list_studio_items(project_id) if item.id == studio_item_id),
+            None,
+        )
+        if clip is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        if clip.item_kind != "media" or clip.kind not in {"photo", "video"}:
+            raise HTTPException(
+                status_code=422,
+                detail="Eyedropper works on photo and video clips only.",
+            )
+        media_row = (
+            db.get_media(int(clip.source_media_id))
+            if clip.source_media_id is not None
+            else None
+        )
+        media_path = resolve_media_file(db, media_row) if media_row is not None else None
+        if media_path is None:
+            raise HTTPException(status_code=409, detail="This media file is offline.")
+        model = read_grade(clip.effect_settings)
+        expected: int | None = None
+        if expected_revision is not None:
+            try:
+                expected = int(expected_revision)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail="expected_revision must be an integer"
+                ) from exc
+            if int(model.revision) != expected:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": "Grade changed since this sample started",
+                        "code": "STALE_REVISION",
+                        "revision": model.revision,
+                    },
+                )
+        if grade_is_managed_sdr(clip.effect_settings):
+            try:
+                require_managed_executable(clip.effect_settings)
+            except ManagedApplyError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"message": str(exc), "code": exc.code},
+                ) from exc
+        local = quantize_preview_time(t_s)
+        origin = float(clip.source_start or 0.0)
+        abs_t = origin + local
+        if clip.source_end is not None:
+            abs_t = min(abs_t, float(clip.source_end))
+        abs_t = max(0.0, abs_t)
+        frame_request = PreviewFrameRequest(
+            media_path=media_path,
+            kind=str(clip.kind),
+            source_time_s=abs_t if clip.kind == "video" else 0.0,
+            image=image_adjust_from_effect_settings(None),
+            look=color_look_from_effect_settings(None),
+            effect_settings=clip.effect_settings
+            if grade_is_managed_sdr(clip.effect_settings)
+            else None,
+            source_in_s=origin,
+            source_out_s=(
+                float(clip.source_end) if clip.source_end is not None else None
+            ),
+        )
+        try:
+            jpeg = await asyncio.to_thread(
+                render_preview_frame,
+                frame_request,
+                data_dir=settings.data_dir,
+            )
+            # Re-read grade after the potentially slow render.
+            fresh = next(
+                (
+                    item
+                    for item in db.list_studio_items(project_id)
+                    if item.id == studio_item_id
+                ),
+                None,
+            )
+            if fresh is None:
+                raise HTTPException(status_code=404, detail="Studio item not found")
+            model = read_grade(fresh.effect_settings)
+            if expected is not None and int(model.revision) != expected:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": "Grade changed since this sample started",
+                        "code": "STALE_REVISION",
+                        "revision": model.revision,
+                    },
+                )
+            rgb, box, size = sample_preview_jpeg(
+                jpeg, u=u, v=v, neighborhood=neighborhood
+            )
+            sample = build_eyedropper_payload(
+                rgb=rgb,
+                frame=int(round(abs_t * 30.0)),
+                revision=int(model.revision),
+                domain=domain,
+                neighborhood=box,
+                source_time_s=local,
+                size=size,
+            )
+        except ManagedEyedropperError as exc:
+            status = 409 if exc.code == "STALE_FRAME" else 400
+            raise HTTPException(
+                status_code=status,
+                detail={"message": str(exc), "code": exc.code},
+            ) from exc
+        except PreviewFrameError as exc:
+            status = 409 if exc.code in {"media_missing", "lut_invalid"} else 500
+            if exc.code == "unsupported":
+                status = 422
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+        return JSONResponse({"ok": True, "id": clip.id, "sample": sample})
+
+    @app.get("/api/studio/{studio_item_id}/grade/bake.cube")
+    async def api_studio_grade_bake_cube(
+        studio_item_id: int, rev: int | None = Query(None)
+    ) -> Response:
+        """Serve a pointwise managed bake for the WebGL LUT adapter (#360).
+
+        Spatial grades are rejected; the client must use the CPU preview path.
+        """
+        from orga_drone.studio_grade_model import read_grade
+        from orga_drone.studio_managed_apply import (
+            ManagedApplyError,
+            bake_managed_grade_cube,
+            grade_is_managed_pointwise,
+            grade_is_managed_sdr,
+            managed_grade_digest,
+            require_managed_pointwise,
+        )
+
+        try:
+            project_id = _clip_project_id(studio_item_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        clip = next(
+            (item for item in db.list_studio_items(project_id) if item.id == studio_item_id),
+            None,
+        )
+        if clip is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        if not grade_is_managed_sdr(clip.effect_settings):
+            raise HTTPException(
+                status_code=422,
+                detail={"message": "Managed bake requires managed-sdr-v1", "code": "UNSUPPORTED_GRADE"},
+            )
+        model = read_grade(clip.effect_settings)
+        if rev is not None and int(model.revision) != int(rev):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "Grade changed since this bake was requested",
+                    "code": "STALE_REVISION",
+                    "revision": model.revision,
+                },
+            )
+        if not grade_is_managed_pointwise(clip.effect_settings):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "Spatial managed grades need the CPU preview path",
+                    "code": "UNSUPPORTED_GRADE",
+                },
+            )
+        try:
+            require_managed_pointwise(clip.effect_settings)
+        except ManagedApplyError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": str(exc), "code": exc.code},
+            ) from exc
+        digest = managed_grade_digest(clip.effect_settings, data_dir=settings.data_dir)
+        assert digest is not None and model.grade is not None
+        work = settings.data_dir / "export-work" / "managed-grades"
+        work.mkdir(parents=True, exist_ok=True)
+        cube = work / f"managed_{digest[:16]}.cube"
+        try:
+            if not cube.is_file():
+                await asyncio.to_thread(
+                    bake_managed_grade_cube,
+                    model.grade,
+                    cube,
+                    data_dir=settings.data_dir,
+                )
+        except ManagedApplyError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"message": str(exc), "code": exc.code},
+            ) from exc
+        return FileResponse(
+            cube,
+            media_type="text/plain",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Orga-Managed-Bake": digest[:16],
+                "X-Orga-Grade-Revision": str(model.revision),
+            },
         )
 
     async def _import_lut_from_request(request: Request) -> JSONResponse:
@@ -2231,8 +3616,27 @@ def create_app() -> FastAPI:
                 status_code=400, detail="JSON body must include a quick look id"
             )
         try:
+            leaf_id = _collage_leaf_id(payload)
+            body = {k: v for k, v in payload.items() if k != "leaf_id"}
             with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
-                item = db.set_studio_quick_look(studio_item_id, payload)
+                if leaf_id:
+                    item = db.set_studio_collage_leaf_grade(
+                        studio_item_id, leaf_id, section="look", payload=body
+                    )
+                    grade_blob = _leaf_grade_blob(item, leaf_id)
+                    look_out = {
+                        "ok": True,
+                        "id": item.id,
+                        "leaf_id": leaf_id,
+                        "quick_look": look_id_from_effect_settings(grade_blob),
+                        "image": image_adjust_from_effect_settings(grade_blob).as_dict(),
+                    }
+                    if getattr(item, "collage_spec", None):
+                        look_out["collage_spec"] = public_collage_spec(
+                            collage_spec_from_raw(item.collage_spec)
+                        )
+                    return JSONResponse(look_out)
+                item = db.set_studio_quick_look(studio_item_id, body)
         except ValueError as exc:
             msg = str(exc)
             if "not found" in msg:
@@ -2247,16 +3651,275 @@ def create_app() -> FastAPI:
             }
         )
 
+    @app.get("/api/studio/{studio_item_id}/grade/selection-overlay")
+    async def api_studio_selection_overlay(
+        studio_item_id: int,
+        selection_id: str = Query(...),
+        max_edge: int = Query(512, ge=64, le=2048),
+        expected_revision: str | None = Query(None),
+    ) -> Response:
+        """Preview-only PNG of the affected selection region (#537).
+
+        Uses spatial mask rasterization (feather + combine) and invert.
+        RGB qualifiers are not baked into this overlay. Never mixed into export.
+        """
+        from io import BytesIO
+
+        from PIL import Image
+
+        from orga_drone.studio_grade_model import read_grade
+        from orga_drone.studio_managed_selection import (
+            ManagedSelectionError,
+            rasterize_selection_coverage,
+            selection_by_id,
+        )
+
+        project_id = _clip_project_id(studio_item_id)
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        clip = next(
+            (item for item in db.list_studio_items(project_id) if item.id == studio_item_id),
+            None,
+        )
+        if clip is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        model = read_grade(clip.effect_settings)
+        if model.evaluator != "managed-sdr-v1" or model.grade is None:
+            raise HTTPException(status_code=422, detail="Managed grade required")
+        if expected_revision is not None and expected_revision != "":
+            try:
+                if int(expected_revision) != int(model.revision):
+                    raise HTTPException(status_code=409, detail="Grade revision mismatch")
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail="expected_revision must be an integer"
+                ) from exc
+        try:
+            selection = selection_by_id(model.grade.get("selections") or [], selection_id)
+        except ManagedSelectionError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if selection is None:
+            raise HTTPException(status_code=404, detail="selection not found")
+
+        # Prefer media aspect; fall back to square preview raster.
+        width = 512
+        height = 512
+        if clip.media_path:
+            media_path = Path(clip.media_path)
+            if media_path.is_file():
+                try:
+                    with Image.open(media_path) as src:
+                        sw, sh = src.size
+                    if sw > 0 and sh > 0:
+                        scale = float(max_edge) / float(max(sw, sh))
+                        width = max(1, int(round(sw * scale)))
+                        height = max(1, int(round(sh * scale)))
+                except OSError:
+                    pass
+        try:
+            weights = rasterize_selection_coverage(
+                selection, width=width, height=height
+            )
+        except ManagedSelectionError as exc:
+            # Qualifier-only / unsupported: fall back to spatial mask without qualifier.
+            if "qualifier" in str(exc).lower():
+                mask = selection.get("mask") if isinstance(selection, dict) else None
+                from orga_drone.studio_managed_masks import invert_coverage
+                from orga_drone.studio_managed_selection import rasterize_mask_coverage
+
+                weights = rasterize_mask_coverage(
+                    mask if isinstance(mask, dict) else None,
+                    width=width,
+                    height=height,
+                )
+                if bool(selection.get("invert", False)):
+                    weights = [invert_coverage(value) for value in weights]
+            else:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        rgba = bytearray(width * height * 4)
+        for index, weight in enumerate(weights):
+            alpha = max(0, min(255, int(round(float(weight) * 140.0))))
+            base = index * 4
+            if alpha:
+                rgba[base] = 64
+                rgba[base + 1] = 200
+                rgba[base + 2] = 255
+                rgba[base + 3] = alpha
+        image = Image.frombytes("RGBA", (width, height), bytes(rgba))
+        buffer = BytesIO()
+        image.save(buffer, format="PNG", optimize=True)
+        return Response(
+            content=buffer.getvalue(),
+            media_type="image/png",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Orga-Overlay": "preview-only",
+                "X-Orga-Selection-Id": selection_id,
+            },
+        )
+
+    @app.post("/api/studio/{studio_item_id}/grade/object-select")
+    async def api_studio_grade_object_select(
+        studio_item_id: int, request: Request
+    ) -> JSONResponse:
+        """Local offline object proposal from click seed(s) (#539/#540/#550).
+
+        Does not mutate the grade. Client accepts via upsert_selection.
+        Uses source media pixels only — never uploads. Optional ``seeds`` are
+        unioned with the primary ``u``/``v`` click; ``expand_passes`` grows the
+        connected region into nearby similar colors.
+        """
+        from orga_drone.studio_grade_model import read_grade
+        from orga_drone.studio_object_select import (
+            MAX_OBJECT_SEEDS,
+            ObjectSelectError,
+            propose_object_polygon,
+        )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        raw_u = payload.get("u")
+        raw_v = payload.get("v")
+        if raw_u is None or raw_v is None:
+            raise HTTPException(status_code=400, detail="u and v are required")
+        try:
+            u = float(raw_u)
+            v = float(raw_v)
+            max_edge = (
+                int(payload["max_edge"]) if payload.get("max_edge") is not None else 640
+            )
+            tol = float(payload["tol"]) if payload.get("tol") is not None else 16.0
+            expand_passes = (
+                int(payload["expand_passes"])
+                if payload.get("expand_passes") is not None
+                else 2
+            )
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail="u, v, max_edge, tol and expand_passes must be numbers",
+            ) from exc
+        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            raise HTTPException(status_code=400, detail="u and v must be in [0, 1]")
+        if max_edge < 64 or max_edge > 2048:
+            raise HTTPException(status_code=400, detail="max_edge must be 64..2048")
+        if tol < 1.0 or tol > 64.0:
+            raise HTTPException(status_code=400, detail="tol must be 1..64")
+        if expand_passes < 0 or expand_passes > 8:
+            raise HTTPException(status_code=400, detail="expand_passes must be 0..8")
+        raw_seeds = payload.get("seeds")
+        seeds: list[list[float]] | None = None
+        if raw_seeds is not None:
+            if not isinstance(raw_seeds, list):
+                raise HTTPException(status_code=400, detail="seeds must be a list")
+            if len(raw_seeds) > MAX_OBJECT_SEEDS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"At most {MAX_OBJECT_SEEDS} seeds allowed",
+                )
+            seeds = []
+            for entry in raw_seeds:
+                if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+                    raise HTTPException(
+                        status_code=400, detail="Each seed must be [u, v]"
+                    )
+                try:
+                    seeds.append([float(entry[0]), float(entry[1])])
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=400, detail="Each seed must be [u, v] numbers"
+                    ) from exc
+
+        project_id = _clip_project_id(studio_item_id)
+        if project_id is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        clip = next(
+            (item for item in db.list_studio_items(project_id) if item.id == studio_item_id),
+            None,
+        )
+        if clip is None:
+            raise HTTPException(status_code=404, detail="Studio item not found")
+        if clip.item_kind != "media" or clip.kind != "photo":
+            raise HTTPException(
+                status_code=422,
+                detail="Object select is available for photo clips in this release.",
+            )
+        media_row = (
+            db.get_media(int(clip.source_media_id))
+            if clip.source_media_id is not None
+            else None
+        )
+        media_path = resolve_media_file(db, media_row) if media_row is not None else None
+        if media_path is None:
+            raise HTTPException(status_code=409, detail="This media file is offline.")
+        model = read_grade(clip.effect_settings)
+        if model.evaluator != "managed-sdr-v1" or model.grade is None:
+            raise HTTPException(status_code=422, detail="Managed grade required")
+        expected_revision = payload.get("expected_revision")
+        if expected_revision is not None:
+            try:
+                if int(expected_revision) != int(model.revision):
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "message": "Grade changed since this proposal started",
+                            "code": "STALE_REVISION",
+                            "revision": model.revision,
+                        },
+                    )
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400, detail="expected_revision must be an integer"
+                ) from exc
+        try:
+            proposal = propose_object_polygon(
+                Path(media_path),
+                u,
+                v,
+                seeds=seeds,
+                max_edge=max_edge,
+                tol=tol,
+                expand_passes=expand_passes,
+            )
+        except ObjectSelectError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse(
+            {
+                "ok": True,
+                "revision": model.revision,
+                "proposal": {
+                    "points": proposal.points,
+                    "closed": proposal.closed,
+                    "coverage": proposal.coverage,
+                    "method": proposal.method,
+                    "elapsed_s": round(proposal.elapsed_s, 4),
+                    "proposal_size": list(proposal.proposal_size),
+                    "seed_uv": list(proposal.seed_uv),
+                    "seeds_uv": [list(s) for s in proposal.seeds_uv],
+                    "expand_passes": proposal.expand_passes,
+                },
+            }
+        )
+
     @app.get("/api/studio/{studio_item_id}/preview-frame")
     async def api_studio_preview_frame(
         studio_item_id: int,
         t_s: float = Query(0.0),
         detail: int = Query(0),
+        before: bool = Query(False),
+        expected_revision: str | None = Query(None),
+        story_s: float | None = Query(None),
     ) -> Response:
         """JPEG still using the same grade+LUT builders as export (ADR 0028).
 
         ``t_s`` is the source offset from the clip in-point (after slow-motion /
-        speed mapping on the client), not Story time.
+        speed mapping on the client), not Story time. ``story_s`` is optional
+        absolute Story time for #358 story-local grade animation.
         """
         project_id = _clip_project_id(studio_item_id)
         if project_id is None:
@@ -2294,7 +3957,27 @@ def create_app() -> FastAPI:
         else:
             image = image_adjust_from_effect_settings(clip.effect_settings)
             look = base_look
-        if not color_needs_preview_still(look, hsl, color_wheels):
+        from orga_drone.studio_managed_apply import (
+            ManagedApplyError,
+            grade_is_managed_sdr,
+            require_managed_executable,
+        )
+
+        managed_preview = False
+        if grade_is_managed_sdr(clip.effect_settings):
+            try:
+                require_managed_executable(clip.effect_settings)
+            except ManagedApplyError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"message": str(exc), "code": exc.code},
+                ) from exc
+            managed_preview = True
+        if (
+            not before
+            and not managed_preview
+            and not color_needs_preview_still(look, hsl, color_wheels)
+        ):
             raise HTTPException(
                 status_code=422,
                 detail="No color file, HSL adjustment, or color wheels are active on this clip.",
@@ -2307,20 +3990,31 @@ def create_app() -> FastAPI:
         from orga_drone.studio_image import saturation_multiplier
 
         ramp = saturation_ramp_from_effect_settings(clip.effect_settings)
+        frame_request = PreviewFrameRequest(
+            media_path=media_path,
+            kind=str(clip.kind),
+            source_time_s=abs_t if clip.kind == "video" else 0.0,
+            image=image,
+            look=look,
+            hsl=hsl,
+            color_wheels=color_wheels,
+            detail=bool(detail),
+            saturation=saturation_multiplier(ramp, local) if clip.kind == "video" else 1.0,
+            effect_settings=clip.effect_settings if managed_preview else None,
+            source_in_s=origin,
+            source_out_s=(
+                float(clip.source_end) if clip.source_end is not None else None
+            ),
+            story_time_s=float(story_s) if story_s is not None else None,
+        )
+        if before:
+            from orga_drone.studio_preview_frame import before_color_request
+
+            frame_request = before_color_request(frame_request)
         try:
             jpeg = await asyncio.to_thread(
                 render_preview_frame,
-                PreviewFrameRequest(
-                    media_path=media_path,
-                    kind=str(clip.kind),
-                    source_time_s=abs_t if clip.kind == "video" else 0.0,
-                    image=image,
-                    look=look,
-                    hsl=hsl,
-                    color_wheels=color_wheels,
-                    detail=bool(detail),
-                    saturation=saturation_multiplier(ramp, local) if clip.kind == "video" else 1.0,
-                ),
+                frame_request,
                 data_dir=settings.data_dir,
             )
         except LutMissingError as exc:
@@ -2333,12 +4027,37 @@ def create_app() -> FastAPI:
             if exc.code == "unsupported":
                 status = 422
             raise HTTPException(status_code=status, detail=str(exc)) from exc
+        grade_revision = ""
+        if managed_preview:
+            try:
+                from orga_drone.studio_grade_model import read_grade
+
+                grade_revision = str(read_grade(clip.effect_settings).revision)
+            except Exception:
+                grade_revision = ""
+        if (
+            expected_revision is not None
+            and str(expected_revision).strip() != ""
+            and grade_revision
+            and str(expected_revision) != grade_revision
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "Preview frame grade revision is stale.",
+                    "code": "stale_grade_revision",
+                    "expected": str(expected_revision),
+                    "actual": grade_revision,
+                },
+            )
         return FileResponse(
             jpeg,
             media_type="image/jpeg",
             headers={
                 "Cache-Control": "no-store",
                 "X-Orga-Preview-Still": "1",
+                "X-Orga-Preview-Time-S": f"{local:.3f}",
+                "X-Orga-Grade-Revision": grade_revision,
             },
         )
 
@@ -2430,21 +4149,38 @@ def create_app() -> FastAPI:
                 status_code=400, detail="JSON body must include HSL settings"
             )
         try:
+            leaf_id = _collage_leaf_id(payload)
+            body = {k: v for k, v in payload.items() if k != "leaf_id"}
             with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
-                item = db.set_studio_hsl(studio_item_id, payload)
+                if leaf_id:
+                    item = db.set_studio_collage_leaf_grade(
+                        studio_item_id, leaf_id, section="hsl", payload=body
+                    )
+                    hsl = hsl_adjust_from_effect_settings(_leaf_grade_blob(item, leaf_id))
+                else:
+                    item = db.set_studio_hsl(studio_item_id, body)
+                    hsl = hsl_adjust_from_effect_settings(item.effect_settings)
         except ValueError as exc:
             msg = str(exc)
             if "not found" in msg:
                 raise HTTPException(status_code=404, detail=msg) from exc
             raise HTTPException(status_code=400, detail=msg) from exc
-        hsl = hsl_adjust_from_effect_settings(item.effect_settings)
-        return JSONResponse(
-            {
-                "ok": True,
-                "id": item.id,
-                "hsl": hsl.as_dict(),
-            }
-        )
+        hsl_out: dict[str, Any] = {
+            "ok": True,
+            "id": item.id,
+            "leaf_id": leaf_id,
+            "hsl": hsl.as_dict(),
+        }
+        if leaf_id and getattr(item, "collage_spec", None):
+            from orga_drone.studio_collage import (
+                collage_spec_from_raw,
+                public_collage_spec,
+            )
+
+            hsl_out["collage_spec"] = public_collage_spec(
+                collage_spec_from_raw(item.collage_spec)
+            )
+        return JSONResponse(hsl_out)
 
     @app.patch("/api/studio/{studio_item_id}/color-wheels")
     async def api_studio_color_wheels(
@@ -2460,21 +4196,43 @@ def create_app() -> FastAPI:
                 status_code=400, detail="JSON body must include colour wheels"
             )
         try:
+            leaf_id = _collage_leaf_id(payload)
+            body = {k: v for k, v in payload.items() if k != "leaf_id"}
             with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
-                item = db.set_studio_color_wheels(studio_item_id, payload)
+                if leaf_id:
+                    item = db.set_studio_collage_leaf_grade(
+                        studio_item_id,
+                        leaf_id,
+                        section="color-wheels",
+                        payload=body,
+                    )
+                    color_wheels = color_wheels_from_effect_settings(
+                        _leaf_grade_blob(item, leaf_id)
+                    )
+                else:
+                    item = db.set_studio_color_wheels(studio_item_id, body)
+                    color_wheels = color_wheels_from_effect_settings(item.effect_settings)
         except ValueError as exc:
             msg = str(exc)
             if "not found" in msg:
                 raise HTTPException(status_code=404, detail=msg) from exc
             raise HTTPException(status_code=400, detail=msg) from exc
-        color_wheels = color_wheels_from_effect_settings(item.effect_settings)
-        return JSONResponse(
-            {
-                "ok": True,
-                "id": item.id,
-                "color_wheels": color_wheels.as_dict(),
-            }
-        )
+        wheels_out: dict[str, Any] = {
+            "ok": True,
+            "id": item.id,
+            "leaf_id": leaf_id,
+            "color_wheels": color_wheels.as_dict(),
+        }
+        if leaf_id and getattr(item, "collage_spec", None):
+            from orga_drone.studio_collage import (
+                collage_spec_from_raw,
+                public_collage_spec,
+            )
+
+            wheels_out["collage_spec"] = public_collage_spec(
+                collage_spec_from_raw(item.collage_spec)
+            )
+        return JSONResponse(wheels_out)
 
     @app.patch("/api/studio/{studio_item_id}/color")
     async def api_studio_color_look(
@@ -2503,21 +4261,38 @@ def create_app() -> FastAPI:
                         detail="A LUT file is missing. Choose the .cube again.",
                     ) from exc
         try:
+            leaf_id = _collage_leaf_id(payload)
+            body = {k: v for k, v in payload.items() if k != "leaf_id"}
             with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
-                item = db.set_studio_color_look(studio_item_id, payload)
+                if leaf_id:
+                    item = db.set_studio_collage_leaf_grade(
+                        studio_item_id, leaf_id, section="color", payload=body
+                    )
+                    look = color_look_from_effect_settings(_leaf_grade_blob(item, leaf_id))
+                else:
+                    item = db.set_studio_color_look(studio_item_id, body)
+                    look = color_look_from_effect_settings(item.effect_settings)
         except ValueError as exc:
             msg = str(exc)
             if "not found" in msg:
                 raise HTTPException(status_code=404, detail=msg) from exc
             raise HTTPException(status_code=400, detail=msg) from exc
-        look = color_look_from_effect_settings(item.effect_settings)
-        return JSONResponse(
-            {
-                "ok": True,
-                "id": item.id,
-                "color_look": look.as_dict(),
-            }
-        )
+        look_out: dict[str, Any] = {
+            "ok": True,
+            "id": item.id,
+            "leaf_id": leaf_id,
+            "color_look": look.as_dict(),
+        }
+        if leaf_id and getattr(item, "collage_spec", None):
+            from orga_drone.studio_collage import (
+                collage_spec_from_raw,
+                public_collage_spec,
+            )
+
+            look_out["collage_spec"] = public_collage_spec(
+                collage_spec_from_raw(item.collage_spec)
+            )
+        return JSONResponse(look_out)
 
     @app.patch("/api/studio/{studio_item_id}/color-animation")
     async def api_studio_color_animation(
@@ -2579,6 +4354,25 @@ def create_app() -> FastAPI:
                 "saturation_ramp": ramp.as_dict(),
             }
         )
+
+    @app.patch("/api/studio/{studio_item_id}/speed-ramp")
+    async def api_studio_speed_ramp(studio_item_id: int, request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict) or "speed_ramp" not in payload:
+                raise ValueError("JSON body must include speed_ramp")
+            with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
+                item = db.set_studio_speed_ramp(studio_item_id, payload["speed_ramp"])
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        from orga_drone.studio_speed_ramp import ramp_from_settings
+
+        ramp = ramp_from_settings(item.effect_settings)
+        items = db.list_studio_items(item.project_id)
+        seconds = effective_item_seconds(item, items, soundtrack_once_s(db.list_studio_music(item.project_id)))
+        return JSONResponse({"ok": True, "id": item.id,
+                             "speed_ramp": ramp.as_dict() if ramp else None,
+                             "effective_duration_s": seconds})
 
     @app.patch("/api/studio/{studio_item_id}/effect-lane")
     async def api_studio_effect_lane(
@@ -2804,7 +4598,8 @@ def create_app() -> FastAPI:
         if not isinstance(payload, dict):
             raise HTTPException(status_code=400, detail="JSON body must include map")
         try:
-            item = db.set_studio_map(studio_item_id, payload)
+            with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
+                item = db.set_studio_map(studio_item_id, payload)
         except ValueError as exc:
             msg = str(exc)
             if "not found" in msg:
@@ -2835,7 +4630,8 @@ def create_app() -> FastAPI:
                 status_code=400, detail="JSON body must include enabled"
             )
         try:
-            item = db.set_studio_hud(studio_item_id, payload)
+            with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
+                item = db.set_studio_hud(studio_item_id, payload)
         except ValueError as exc:
             msg = str(exc)
             if "not found" in msg:
@@ -2878,13 +4674,14 @@ def create_app() -> FastAPI:
                 status_code=400, detail="repeat count must be a whole number from 1 to 8"
             )
         try:
-            with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
-                item = db.set_studio_section(
-                    studio_item_id,
-                    source_in_s=float(raw_in),
-                    source_out_s=float(raw_out),
-                    repeats=raw_repeats,
-                )
+            pid = _clip_project_id(studio_item_id)
+            if pid is None:
+                raise ValueError("studio item not found")
+            with transactional_story_edit(db, pid, group=_history_group(request)) as conn:
+                apply_timeline(db, pid, studio_item_id, "timeline.trim",
+                    {"source_in_s": raw_in, "source_out_s": raw_out},
+                    connection=conn, repeats=raw_repeats)
+                item = next(c for c in db.list_studio_items(pid, connection=conn) if c.id == studio_item_id)
         except ValueError as exc:
             msg = str(exc)
             if "not found" in msg:
@@ -3223,6 +5020,7 @@ def create_app() -> FastAPI:
                         source_in_s=left.source_in_s,
                         source_out_s=left.source_out_s,
                         playback_speed=left.playback_speed,
+                        effect_settings=left.effect_settings,
                         section_repeats=section_repeats_from_effect_settings(
                             left.effect_settings
                         ),
@@ -3240,6 +5038,7 @@ def create_app() -> FastAPI:
                         source_in_s=right.source_in_s,
                         source_out_s=right.source_out_s,
                         playback_speed=right.playback_speed,
+                        effect_settings=right.effect_settings,
                         section_repeats=section_repeats_from_effect_settings(
                             right.effect_settings
                         ),
@@ -3488,47 +5287,18 @@ def create_app() -> FastAPI:
         work: Callable[..., Path],
         translate: Callable[[str], str],
     ) -> JSONResponse:
-        from orga_drone.export.studio_encoder import ExportCancelled, StudioExportError
-
-        from orga_drone.studio_export import translate_export_error
+        from orga_drone.export.studio_encoder import StudioExportError
+        from orga_drone.studio_export import start_studio_export_job
 
         store: ExportJobStore = app.state.export_jobs
-        job = store.try_create()
-        if job is None:
+        try:
+            job_id = start_studio_export_job(store, work, translate)
+        except StudioExportError as exc:
             raise HTTPException(
                 status_code=409,
-                detail="An export is already running. Wait for it to finish.",
-            )
-        cancel_event = store.cancel_event(job.id)
-
-        def _worker() -> None:
-            store.mark_running(job.id)
-
-            def on_progress(progress: dict[str, Any]) -> None:
-                store.apply_progress(job.id, progress)
-
-            try:
-                result = work(on_progress, cancel_event)
-                store.complete(
-                    job.id,
-                    output_path=str(result),
-                    directory=str(result.parent),
-                )
-            except ExportCancelled:
-                store.finish_cancelled(job.id)
-            except StudioExportError as exc:
-                if cancel_event is not None and cancel_event.is_set():
-                    store.finish_cancelled(job.id)
-                else:
-                    store.fail(job.id, translate_export_error(exc, translate))
-            except Exception as exc:  # noqa: BLE001
-                if cancel_event is not None and cancel_event.is_set():
-                    store.finish_cancelled(job.id)
-                else:
-                    store.fail(job.id, f"Export failed: {exc}")
-
-        threading.Thread(target=_worker, name=f"studio-export-{job.id}", daemon=True).start()
-        return JSONResponse({"ok": True, "job_id": job.id})
+                detail=translate(str(exc)),
+            ) from exc
+        return JSONResponse({"ok": True, "job_id": job_id})
 
     def _media_export_error(exc: BaseException, translate: Callable[[str], str]) -> HTTPException:
         from orga_drone.export.studio_encoder import StudioExportError
@@ -3607,9 +5377,270 @@ def create_app() -> FastAPI:
             identity_key=make_identity_key(row.filename, row.size_bytes, row.recorded_at),
             look_id=look_id,
         )
-        return JSONResponse(
-            {"ok": True, "image": image.as_dict(), "look_id": look_id or ""}
+        return JSONResponse(_photo_color_response(row))
+
+    def _require_photo_row(media_id: int, translate):
+        row = db.get_media(media_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=translate("Media not found."))
+        if row.kind != "photo":
+            raise HTTPException(
+                status_code=400,
+                detail=translate("Photo adjustments are only for a photo."),
+            )
+        return row
+
+    def _photo_color_response(row) -> dict:
+        from orga_drone.photo_color import (
+            photo_color_history_flags,
+            photo_color_needs_server_preview,
+            photo_color_parts,
         )
+
+        raw = db.get_image_adjust_json(row.path)
+        parts = photo_color_parts(raw)
+        return {
+            "ok": True,
+            "image": parts.image.as_dict(),
+            "look_id": parts.look_id or "",
+            "hsl": parts.hsl.as_dict(),
+            "color_wheels": parts.color_wheels.as_dict(),
+            "color": parts.color_look.as_dict(),
+            "managed": parts.managed,
+            "needs_server_preview": photo_color_needs_server_preview(raw),
+            **photo_color_history_flags(row.path),
+        }
+
+    @app.get("/api/media/{media_id}/color")
+    async def api_media_color_get(media_id: int, request: Request) -> JSONResponse:
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        return JSONResponse(_photo_color_response(row))
+
+    @app.patch("/api/media/{media_id}/hsl")
+    async def api_media_hsl_patch(media_id: int, request: Request) -> JSONResponse:
+        from orga_drone.db import make_identity_key
+        from orga_drone.photo_color import merge_photo_hsl, photo_color_parts
+        from orga_drone.studio_hsl import parse_hsl_payload
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        existing = db.get_image_adjust_json(row.path)
+        current = photo_color_parts(existing).hsl
+        try:
+            hsl = parse_hsl_payload(payload, current)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raw = merge_photo_hsl(existing, hsl)
+        db.set_image_adjust_json(
+            row.path,
+            raw,
+            identity_key=make_identity_key(row.filename, row.size_bytes, row.recorded_at),
+        )
+        return JSONResponse(_photo_color_response(row))
+
+    @app.patch("/api/media/{media_id}/color-wheels")
+    async def api_media_color_wheels_patch(media_id: int, request: Request) -> JSONResponse:
+        from orga_drone.db import make_identity_key
+        from orga_drone.photo_color import merge_photo_color_wheels, photo_color_parts
+        from orga_drone.studio_color_wheels import parse_color_wheels_payload
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        existing = db.get_image_adjust_json(row.path)
+        current = photo_color_parts(existing).color_wheels
+        try:
+            wheels = parse_color_wheels_payload(payload, current)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raw = merge_photo_color_wheels(existing, wheels)
+        db.set_image_adjust_json(
+            row.path,
+            raw,
+            identity_key=make_identity_key(row.filename, row.size_bytes, row.recorded_at),
+        )
+        return JSONResponse(_photo_color_response(row))
+
+    @app.patch("/api/media/{media_id}/color-look")
+    async def api_media_color_look_patch(media_id: int, request: Request) -> JSONResponse:
+        from orga_drone.db import make_identity_key
+        from orga_drone.photo_color import merge_photo_color_look
+        from orga_drone.studio_lut import parse_color_look_payload
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        existing = db.get_image_adjust_json(row.path)
+        try:
+            look = parse_color_look_payload(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raw = merge_photo_color_look(existing, look)
+        db.set_image_adjust_json(
+            row.path,
+            raw,
+            identity_key=make_identity_key(row.filename, row.size_bytes, row.recorded_at),
+        )
+        return JSONResponse(_photo_color_response(row))
+
+    @app.post("/api/media/{media_id}/color/undo")
+    async def api_media_color_undo(media_id: int, request: Request) -> JSONResponse:
+        from orga_drone.db import make_identity_key
+        from orga_drone.photo_color import undo_photo_color
+
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        current = db.get_image_adjust_json(row.path)
+        previous = undo_photo_color(row.path, current)
+        if previous is None:
+            raise HTTPException(status_code=409, detail=translate("Nothing to undo."))
+        db.set_image_adjust_json(
+            row.path,
+            previous or None,
+            identity_key=make_identity_key(row.filename, row.size_bytes, row.recorded_at),
+            record_undo=False,
+        )
+        return JSONResponse(_photo_color_response(row))
+
+    @app.post("/api/media/{media_id}/color/redo")
+    async def api_media_color_redo(media_id: int, request: Request) -> JSONResponse:
+        from orga_drone.db import make_identity_key
+        from orga_drone.photo_color import redo_photo_color
+
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        current = db.get_image_adjust_json(row.path)
+        nxt = redo_photo_color(row.path, current)
+        if nxt is None:
+            raise HTTPException(status_code=409, detail=translate("Nothing to redo."))
+        db.set_image_adjust_json(
+            row.path,
+            nxt or None,
+            identity_key=make_identity_key(row.filename, row.size_bytes, row.recorded_at),
+            record_undo=False,
+        )
+        return JSONResponse(_photo_color_response(row))
+
+    @app.get("/api/media/{media_id}/color-preview")
+    async def api_media_color_preview(media_id: int, request: Request) -> Response:
+        from orga_drone.config import settings
+        from orga_drone.photo_color_preview import render_photo_color_preview
+        from orga_drone.studio_preview_frame import PreviewFrameError
+
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        path = Path(row.path)
+        if not path.is_file():
+            raise HTTPException(
+                status_code=404, detail=translate("The source file is not available.")
+            )
+        try:
+            edge = int(request.query_params.get("max_edge") or 1080)
+        except ValueError:
+            edge = 1080
+        edge = max(64, min(2160, edge))
+        try:
+            jpeg = render_photo_color_preview(
+                path,
+                db.get_image_adjust_json(row.path),
+                data_dir=settings.data_dir,
+                max_edge=edge,
+            )
+        except PreviewFrameError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=str(exc) or translate("Could not build the photo color preview."),
+            ) from exc
+        return FileResponse(jpeg, media_type="image/jpeg")
+
+    @app.post("/api/media/{media_id}/grade/wrap")
+    async def api_media_grade_wrap(media_id: int, request: Request) -> JSONResponse:
+        from orga_drone.db import make_identity_key
+        from orga_drone.photo_color import effect_settings_from_photo_raw
+        from orga_drone.studio_grade_persistence import (
+            require_writes_enabled,
+            wrap_legacy_to_canonical,
+        )
+
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        try:
+            require_writes_enabled(settings.data_dir)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        existing = db.get_image_adjust_json(row.path)
+        effect = effect_settings_from_photo_raw(existing)
+        try:
+            document = wrap_legacy_to_canonical(effect)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        blob = json.dumps(document, separators=(",", ":"), sort_keys=True)
+        db.set_image_adjust_json(
+            row.path,
+            blob,
+            identity_key=make_identity_key(row.filename, row.size_bytes, row.recorded_at),
+        )
+        return JSONResponse(_photo_color_response(row))
+
+    @app.post("/api/media/{media_id}/grade/convert-managed")
+    async def api_media_grade_convert_managed(
+        media_id: int, request: Request
+    ) -> JSONResponse:
+        from orga_drone.db import make_identity_key
+        from orga_drone.photo_color import effect_settings_from_photo_raw
+        from orga_drone.studio_grade_persistence import (
+            convert_legacy_to_managed,
+            require_writes_enabled,
+        )
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        translate = get_translator(lang_from_request(request))
+        row = _require_photo_row(media_id, translate)
+        try:
+            require_writes_enabled(settings.data_dir)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        existing = db.get_image_adjust_json(row.path)
+        effect = effect_settings_from_photo_raw(existing)
+        try:
+            document = convert_legacy_to_managed(
+                effect,
+                revision=1,
+                acknowledge_appearance_change=bool(
+                    payload.get("acknowledge_appearance_change")
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        blob = json.dumps(document, separators=(",", ":"), sort_keys=True)
+        db.set_image_adjust_json(
+            row.path,
+            blob,
+            identity_key=make_identity_key(row.filename, row.size_bytes, row.recorded_at),
+        )
+        return JSONResponse(_photo_color_response(row))
 
     @app.post("/api/media/{media_id}/export")
     async def api_media_export(media_id: int, request: Request) -> JSONResponse:
@@ -3633,6 +5664,10 @@ def create_app() -> FastAPI:
         row = db.get_media(media_id)
         image = None
         still_format = None
+        export_width = None
+        export_height = None
+        lock_aspect = True
+        jpeg_quality = None
         if row is not None and row.kind == "photo":
             from orga_drone.export.still_export import normalize_still_format
 
@@ -3640,6 +5675,14 @@ def create_app() -> FastAPI:
                 if export_payload_sets_adjust(payload):
                     image = image_adjust_from_export_payload(payload)
                 still_format = normalize_still_format(payload.get("still_format"))
+                if "width" in payload:
+                    export_width = payload.get("width")
+                if "height" in payload:
+                    export_height = payload.get("height")
+                if "lock_aspect" in payload:
+                    lock_aspect = bool(payload.get("lock_aspect"))
+                if "jpeg_quality" in payload:
+                    jpeg_quality = payload.get("jpeg_quality")
             except ValueError as exc:
                 raise HTTPException(
                     status_code=400,
@@ -3659,6 +5702,10 @@ def create_app() -> FastAPI:
                 overwrite=overwrite,
                 image=image,
                 still_format=still_format,
+                width=export_width,
+                height=export_height,
+                lock_aspect=lock_aspect,
+                jpeg_quality=jpeg_quality,
             )
         except StudioExportError as exc:
             raise _media_export_error(exc, translate) from exc
@@ -3677,6 +5724,104 @@ def create_app() -> FastAPI:
                 cancel_event=cancel_event,
                 image=image,
                 still_format=still_format,
+                width=export_width,
+                height=export_height,
+                lock_aspect=lock_aspect,
+                jpeg_quality=jpeg_quality,
+            )
+
+        return _begin_export_job(_work, translate)
+
+    @app.post("/api/photo-combine/inspect")
+    async def api_photo_combine_inspect(request: Request) -> JSONResponse:
+        from orga_drone.export.studio_encoder import StudioExportError
+        from orga_drone.photo_combine import inspect_combine, parse_combine_payload
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        translate = get_translator(lang_from_request(request))
+        try:
+            spec = parse_combine_payload(payload)
+            result = await asyncio.to_thread(inspect_combine, db, spec)
+        except StudioExportError as exc:
+            raise _media_export_error(exc, translate) from exc
+        return JSONResponse({"ok": True, **result})
+
+    from orga_drone.photo_combine import CombinePreviewCoordinator
+
+    photo_combine_preview_gate = CombinePreviewCoordinator()
+
+    @app.post("/api/photo-combine/preview")
+    async def api_photo_combine_preview(request: Request) -> Response:
+        from orga_drone.export.studio_encoder import ExportCancelled, StudioExportError
+        from orga_drone.photo_combine import parse_combine_payload, render_preview_png
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        translate = get_translator(lang_from_request(request))
+        try:
+            spec = parse_combine_payload(payload)
+        except StudioExportError as exc:
+            raise _media_export_error(exc, translate) from exc
+
+        my_seq, cancel_event = photo_combine_preview_gate.claim()
+        async with photo_combine_preview_gate.lock:
+            if not photo_combine_preview_gate.is_current(my_seq):
+                photo_combine_preview_gate.release(cancel_event)
+                return Response(status_code=409)
+            try:
+                data = await asyncio.to_thread(
+                    render_preview_png, db, spec, cancel_event=cancel_event
+                )
+            except ExportCancelled:
+                return Response(status_code=409)
+            except StudioExportError as exc:
+                raise _media_export_error(exc, translate) from exc
+            finally:
+                photo_combine_preview_gate.release(cancel_event)
+        return Response(content=data, media_type="image/png")
+
+    @app.post("/api/photo-combine/export")
+    async def api_photo_combine_export(request: Request) -> JSONResponse:
+        from orga_drone.export.studio_encoder import StudioExportError
+        from orga_drone.photo_combine import export_combine, parse_combine_payload
+
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        output_path = payload.get("output_path")
+        if not isinstance(output_path, str) or not output_path.strip():
+            raise HTTPException(status_code=400, detail="output_path is required")
+        translate = get_translator(lang_from_request(request))
+        try:
+            spec = parse_combine_payload(payload)
+            # Preflight (geometry + admission) before starting the job.
+            from orga_drone.photo_combine import inspect_combine
+
+            inspect = await asyncio.to_thread(inspect_combine, db, spec)
+            if not inspect.get("ok"):
+                detail = inspect.get("error") or "This combination is too large."
+                raise StudioExportError(str(detail))
+        except StudioExportError as exc:
+            raise _media_export_error(exc, translate) from exc
+
+        def _work(
+            on_progress: Callable[..., None],
+            cancel_event: threading.Event | None,
+        ) -> Path:
+            return export_combine(
+                db,
+                spec,
+                Path(output_path),
+                cancel_event=cancel_event,
+                on_progress=on_progress,
             )
 
         return _begin_export_job(_work, translate)
@@ -3811,17 +5956,9 @@ def create_app() -> FastAPI:
         open_project = db.resolve_studio_page_project()
         if open_project is None:
             return RedirectResponse(url="/studio?msg=studio_need_project", status_code=303)
-        _sid, _created = db.add_studio_item(
-            item.path,
-            identity_key=make_identity_key(
-                item.filename, item.size_bytes, item.recorded_at
-            ),
-            filename=item.filename,
-            recorded_at=item.recorded_at,
-            kind=item.kind,
-            project_id=open_project.id,
-            source_media_id=item.id,
-        )
+        with transactional_story_edit(db, open_project.id) as conn:
+            apply_timeline(db, open_project.id, None, "timeline.add",
+                           {"media_id": media_id}, connection=conn)
         base = studio_add_return_url(media_id, return_to)
         msg = "studio_added"
         if base == "/browse" or base.startswith("/browse?"):
@@ -3833,7 +5970,13 @@ def create_app() -> FastAPI:
 
     @app.post("/studio/add-bulk")
     async def studio_add_bulk(request: Request) -> RedirectResponse:
-        """Add selected Browse media IDs to the open Studio project (skip existing)."""
+        """Add selected Browse media IDs to a Studio project (skip existing).
+
+        ``project_mode=new|existing`` chooses or creates the target (#466).
+        Without a mode, the currently open project is used. A missing open
+        project no longer drops the selection into ``studio_need_project``;
+        Browse receives ``studio_choose_project`` so the chooser can retry.
+        """
         form = await request.form()
         return_to = str(form.get("return_to") or "browse")
         raw_ids = form.getlist("media_ids")
@@ -3849,15 +5992,86 @@ def create_app() -> FastAPI:
         media_ids = media_ids[: max(BROWSE_PAGE_SIZES)]
 
         base = studio_bulk_return_url(return_to)
-        open_project = db.resolve_studio_page_project()
-        if open_project is None:
-            return RedirectResponse(url="/studio?msg=studio_need_project", status_code=303)
         if not media_ids:
             return RedirectResponse(url=base, status_code=303)
 
+        def choose_project_redirect() -> RedirectResponse:
+            """Return to Browse with selection preserved for chooser retry."""
+            selected = ",".join(str(mid) for mid in media_ids)
+            return RedirectResponse(
+                url=append_query_params(
+                    base, msg="studio_choose_project", selected=selected
+                ),
+                status_code=303,
+            )
+
+        mode = str(form.get("project_mode") or "").strip().lower()
+        open_studio = str(form.get("open_studio") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        target = None
+        if mode == "new":
+            title = str(form.get("project_title") or "").strip() or "Your story"
+            target = create_project(db, title, open_created=True)
+        elif mode == "existing":
+            raw_pid = form.get("project_id")
+            try:
+                pid = int(str(raw_pid))
+            except (TypeError, ValueError):
+                pid = 0
+            if pid <= 0:
+                return choose_project_redirect()
+            try:
+                target = open_project(db, pid)
+            except ProjectActionError:
+                return choose_project_redirect()
+        else:
+            target = db.resolve_studio_page_project()
+            if target is None:
+                return choose_project_redirect()
+
+        seed = str(form.get("seed") or "").strip().lower()
+        if seed == "collage":
+            from orga_drone.studio_collage_seed import seed_collage_from_media_ids
+
+            with story_edit(db, target.id, group=_history_group(request)):
+                collage, assigned_n, leftover_n = seed_collage_from_media_ids(
+                    db, target.id, media_ids
+                )
+            collage_params: dict[str, Any] = {
+                "msg": "studio_bulk_added",
+                "added": assigned_n + leftover_n,
+                "skipped": max(0, len(media_ids) - assigned_n - leftover_n),
+                "select": collage.id,
+            }
+            return RedirectResponse(
+                url=append_query_params("/studio", **collage_params),
+                status_code=303,
+            )
+
+        before_ids = {item.id for item in db.list_studio_items(target.id)}
         added_n, skipped_n = db.add_studio_media_ids(
-            media_ids, project_id=open_project.id
+            media_ids, project_id=target.id
         )
+        if open_studio or mode in {"new", "existing"}:
+            after = db.list_studio_items(target.id)
+            select_id = next((item.id for item in after if item.id not in before_ids), None)
+            if select_id is None and after:
+                select_id = after[-1].id
+            params: dict[str, Any] = {
+                "msg": "studio_bulk_added",
+                "added": added_n,
+                "skipped": skipped_n,
+            }
+            if select_id is not None:
+                params["select"] = select_id
+            return RedirectResponse(
+                url=append_query_params("/studio", **params),
+                status_code=303,
+            )
         dest = append_query_params(
             base,
             msg="studio_bulk_added",
@@ -3885,8 +6099,10 @@ def create_app() -> FastAPI:
 
     @app.post("/studio/{studio_item_id}/remove")
     async def studio_remove(studio_item_id: int, request: Request) -> RedirectResponse:
-        with story_edit(db, _clip_project_id(studio_item_id), group=_history_group(request)):
-            db.remove_studio_item(studio_item_id)
+        pid = _clip_project_id(studio_item_id)
+        if pid is not None:
+            with transactional_story_edit(db, pid, group=_history_group(request)) as conn:
+                apply_timeline(db, pid, studio_item_id, "timeline.remove", {}, connection=conn)
         return RedirectResponse(url="/studio?msg=studio_removed", status_code=303)
 
     @app.post("/studio/clear")
@@ -3995,6 +6211,45 @@ def create_app() -> FastAPI:
             media_type="image/jpeg",
             content_disposition_type="inline",
             headers={"Cache-Control": "private, max-age=3600"},
+        )
+
+    @app.get("/media/{media_id}/hero-thumb")
+    async def media_hero_thumb(media_id: int) -> FileResponse:
+        """Serve a mid-resolution Home hero JPEG. Never streams the original.
+
+        If the mid-res cache cannot be produced yet, fall back to the grid
+        thumbnail so a valid online file does not stick on a permanent
+        placeholder. Full-resolution originals are never served here.
+        """
+        item = db.get_media(media_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="Not found")
+        path = resolve_media_file(db, item)
+        if path is None:
+            raise HTTPException(status_code=404, detail="File missing")
+
+        def _hero_or_grid() -> Path:
+            try:
+                return ensure_hero_thumbnail(
+                    media_id=item.id,
+                    path=path,
+                    kind=item.kind,
+                    filename=item.filename,
+                )
+            except OSError:
+                return ensure_thumbnail(
+                    media_id=item.id,
+                    path=path,
+                    kind=item.kind,
+                    filename=item.filename,
+                )
+
+        hero = await asyncio.to_thread(_hero_or_grid)
+        return FileResponse(
+            hero,
+            media_type="image/jpeg",
+            content_disposition_type="inline",
+            headers={"Cache-Control": "private, max-age=86400"},
         )
 
     @app.get("/media/{media_id}/thumb")
@@ -4314,8 +6569,20 @@ def create_app() -> FastAPI:
             if isinstance(payload.get("filename"), str)
             else "export.mp4"
         )
+        file_types_raw = payload.get("file_types")
+        file_types: tuple[str, ...] | None = None
+        if isinstance(file_types_raw, list) and file_types_raw:
+            cleaned = tuple(
+                str(item) for item in file_types_raw if isinstance(item, str) and item.strip()
+            )
+            if cleaned:
+                file_types = cleaned
         try:
-            path = pick_save_file(directory=directory or "", save_filename=filename or "export.mp4")
+            path = pick_save_file(
+                directory=directory or "",
+                save_filename=filename or "export.mp4",
+                file_types=file_types or ("MP4 Files (*.mp4)",),
+            )
         except SaveFilePickerError:
             return JSONResponse(
                 {
@@ -4331,7 +6598,7 @@ def create_app() -> FastAPI:
     @app.post("/api/desktop/pick-open-file")
     async def pick_open_file_dialog(request: Request) -> JSONResponse:
         """Open a native file-open dialog (pywebview desktop shell only)."""
-        from orga_drone.desktop import OpenFilePickerError, pick_open_file
+        from orga_drone.desktop import OpenFilePickerError, pick_open_file, pick_open_files
 
         try:
             payload = await request.json()
@@ -4340,6 +6607,7 @@ def create_app() -> FastAPI:
         if not isinstance(payload, dict):
             payload = {}
         directory = payload.get("directory") if isinstance(payload.get("directory"), str) else ""
+        allow_multiple = bool(payload.get("allow_multiple"))
         file_types_raw = payload.get("file_types")
         file_types: tuple[str, ...] | None = None
         if isinstance(file_types_raw, list) and file_types_raw:
@@ -4349,10 +6617,14 @@ def create_app() -> FastAPI:
             if cleaned:
                 file_types = cleaned
         try:
-            if file_types is None:
-                path = pick_open_file(directory=directory or "")
+            kwargs: dict[str, Any] = {"directory": directory or ""}
+            if file_types is not None:
+                kwargs["file_types"] = file_types
+            if allow_multiple:
+                paths = pick_open_files(allow_multiple=True, **kwargs)
             else:
-                path = pick_open_file(directory=directory or "", file_types=file_types)
+                path = pick_open_file(**kwargs)
+                paths = [path] if path else None
         except OpenFilePickerError:
             return JSONResponse(
                 {
@@ -4361,9 +6633,11 @@ def create_app() -> FastAPI:
                 },
                 status_code=503,
             )
-        if path is None:
+        if not paths:
             return JSONResponse({"status": "cancelled"})
-        return JSONResponse({"status": "ok", "path": path})
+        if allow_multiple:
+            return JSONResponse({"status": "ok", "paths": paths, "path": paths[0]})
+        return JSONResponse({"status": "ok", "path": paths[0]})
 
     @app.post("/library/add")
     async def library_add(path: str = Form(...), label: str = Form("")) -> RedirectResponse:

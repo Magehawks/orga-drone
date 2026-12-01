@@ -40,10 +40,16 @@ Highlights:
   configurable resolution (suggested filename includes that resolution), including photo-only stories at 720/1080; after success, Open video / Show in folder on
   Windows; optional sequential soundtrack playlist (up to 8 local songs; one
   project-level lead-in; loop when there is one song) in preview and export; Title Cards
-  as generated Story items; basic rendered visual transitions; basic per-clip
+  as generated Story items; Studio Collage Composer (`item_kind='collage'`, recursive
+  split layout, library/desktop media, composed still preview, capped multi-video play,
+  PNG/JPEG still export, MP4 Story segment; Image Composer unchanged); basic rendered visual transitions; basic per-clip
   image adjustment for photos and videos (brightness, contrast, saturation, warmth); a linear video saturation ramp from that grade toward black and white; timed text, shape, and image overlays with Fade in, Fade out, and Slide in;
   rectangular blur and pixelate privacy masks (up to 8 per photo or video clip, fixed
-  for the whole clip); per-clip zoom and pan (1×–3×, optional start/end motion); optional flight map (stored GPS route and synced marker on OpenStreetMap tiles when online, otherwise a plain panel; tiles are cached locally and are not bundled); optional telemetry HUD on a video clip with a sibling DJI SRT (elapsed time and relative altitude); time-based
+  for the whole clip); per-clip zoom and pan (1×–3×, optional start/end motion); source-anchored
+  speed ramps (0.25×–20×, compact curve + presets, edge-drag of the Effekt-lane bar with 1×
+  outside, seek-sampled preview above 16×); Timelapse by target duration or 1×–20× speed with
+  explicit Apply that replaces slow motion with a flat ramp (conflict blocking against ramps,
+  repeats and loop; source audio muted; approximate Inspector frame estimate); optional flight map (stored GPS route and synced marker on OpenStreetMap tiles when online, otherwise a plain panel; tiles are cached locally and are not bundled); optional telemetry HUD on a video clip with a sibling DJI SRT (elapsed time and relative altitude); time-based
   Story canvas with Fit to story / zoom; time-proportional soundtrack coverage
   with one draggable project-level start on that canvas)
 
@@ -100,15 +106,9 @@ or accepting one does not change this roadmap. A maintainer may later turn an
 accepted need into a product issue. Shipped work links that user-need issue to
 the release notes. A roadmap edit is a separate maintainer decision.
 
-1. Product intent is written as a **Product Spec** (problem, scope, non-goals).
-2. **Product-Spec-Reviewer** checks the spec against code and vision docs
-   (`docs/PRODUCT_VISION.md` journey filter).
-3. When the slice has meaningful UI/interaction work, **Product-UX-Designer**
-   audits the current interaction model and proposes alternatives. PM then
-   selects a concept. UX does not file implementation issues.
-4. After approval, **Engineering-Planner** produces a technical plan
-   (prefer Cursor Plan Mode for research-first planning).
-5. The main Cursor agent **implements** against the approved plan.
-6. **Implementation-Reviewer** reviews diff, tests, risks, and docs before commit.
-
-Canonical agent roles live under `.cursor/agents/`.
+Approved issues follow [AGENT_WORKFLOW.md](AGENT_WORKFLOW.md): implementation,
+focused tests, PR to develop, independent ChatGPT review, corrections if needed,
+and authorized develop merge. PM/UX/engineering advisors are optional for unresolved
+questions. Periodic Product Owner real-media testing is separate from routine
+merges; full release-candidate validation and human release approval remain.
+This process update does not change any feature's Available now/Later status.

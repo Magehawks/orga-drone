@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -83,6 +85,33 @@ def _make_video(path: Path) -> Path:
     return path
 
 
+def test_same_export_frame_renders_independently_in_separate_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = _make_video(tmp_path / "source.mp4")
+    req = PreviewFrameRequest(
+        video, "video", 0.0, ImageAdjust(), ColorLook(), strict_source=True
+    )
+    start_render = threading.Barrier(2)
+    run = subprocess.run
+
+    def run_concurrently(*args, **kwargs):
+        start_render.wait(timeout=5)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr("orga_drone.studio_preview_frame.subprocess.run", run_concurrently)
+    first, second = tmp_path / "first", tmp_path / "second"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [
+            pool.submit(render_preview_frame, req, data_dir=tmp_path, cache_dir=cache)
+            for cache in (first, second)
+        ]
+        for job, cache in zip(jobs, (first, second), strict=True):
+            result = job.result(timeout=10)
+            assert result.parent == cache
+            assert result.stat().st_size > 0
+
+
 def _red_boost_cube(path: Path) -> Path:
     path.write_text(
         "\n".join(
@@ -146,25 +175,43 @@ def test_preview_filter_reuses_grade_and_lut_builders(tmp_path: Path) -> None:
     assert grade
     assert chain.startswith(grade + ",")
     assert "lut3d=file=" in chain
-    assert "scale=720:720:force_original_aspect_ratio=decrease" in chain
+    assert "scale=1080:1080:force_original_aspect_ratio=decrease" in chain
+    photo_chain = preview_filter_chain(
+        image, look, data_dir=data_dir, work_dir=tmp_path / "photo-work", even_dimensions=True,
+    )
+    assert "force_divisible_by" not in chain
+    assert photo_chain.replace("force_divisible_by=2:", "") == chain
 
 
-def test_render_preview_frame_caches_jpeg(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", ["jpg", "png"])
+@pytest.mark.parametrize("conversion,strength", [(False, 0), (False, 50), (False, 100), (True, 100)])
+def test_render_preview_frame_caches_jpeg(
+    tmp_path: Path, suffix: str, conversion: bool, strength: int,
+) -> None:
     data_dir = tmp_path / "data"
-    photo = _make_photo(tmp_path / "still.jpg")
+    photo = _make_photo(tmp_path / f"still.{suffix}")
     asset = import_lut_from_path(data_dir, _red_boost_cube(tmp_path / "boost.cube"))
     req = PreviewFrameRequest(
         media_path=photo,
         kind="photo",
         source_time_s=0.0,
         image=ImageAdjust(warmth=20),
-        look=ColorLook(creative_lut=asset, creative_strength=100),
+        look=ColorLook(
+            conversion_lut=asset if conversion else "",
+            conversion_confirmed=conversion,
+            creative_lut="" if conversion else asset,
+            creative_strength=strength,
+        ),
     )
     first = render_preview_frame(req, data_dir=data_dir)
     second = render_preview_frame(req, data_dir=data_dir)
     assert first == second
     assert first.suffix == ".jpg"
     assert first.stat().st_size > 100
+    from PIL import Image
+
+    with Image.open(first) as rendered:
+        assert all(dimension % 2 == 0 for dimension in rendered.size)
     assert (data_dir / PREVIEW_STILLS_DIR).is_dir()
     assert not list((data_dir / PREVIEW_STILLS_DIR / "work").glob("*/*"))
 
@@ -222,6 +269,41 @@ def test_cache_key_stable_for_same_inputs(tmp_path: Path) -> None:
         look=ColorLook(),
     )
     assert cache_key_for(other, media_mtime_ns=st.st_mtime_ns, media_size=st.st_size) != a
+
+
+def test_cache_key_includes_animation_clock_fields(tmp_path: Path) -> None:
+    photo = _make_photo(tmp_path / "clock.jpg")
+    st = photo.stat()
+    base = PreviewFrameRequest(
+        media_path=photo,
+        kind="video",
+        source_time_s=3.0,
+        image=ImageAdjust(),
+        look=ColorLook(),
+        source_in_s=1.0,
+        story_time_s=10.0,
+    )
+    key = cache_key_for(base, media_mtime_ns=st.st_mtime_ns, media_size=st.st_size)
+    trimmed = PreviewFrameRequest(
+        media_path=photo,
+        kind="video",
+        source_time_s=3.0,
+        image=ImageAdjust(),
+        look=ColorLook(),
+        source_in_s=2.0,
+        story_time_s=10.0,
+    )
+    assert cache_key_for(trimmed, media_mtime_ns=st.st_mtime_ns, media_size=st.st_size) != key
+    story = PreviewFrameRequest(
+        media_path=photo,
+        kind="video",
+        source_time_s=3.0,
+        image=ImageAdjust(),
+        look=ColorLook(),
+        source_in_s=1.0,
+        story_time_s=11.0,
+    )
+    assert cache_key_for(story, media_mtime_ns=st.st_mtime_ns, media_size=st.st_size) != key
 
 
 def test_preview_frame_api_and_cache_clear(

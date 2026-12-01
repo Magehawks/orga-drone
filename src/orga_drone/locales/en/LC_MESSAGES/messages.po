@@ -136,6 +136,9 @@ msgstr "Music is mixed into the exported MP4. Source video audio is kept when pr
 msgid "Mixing music…"
 msgstr "Mixing music…"
 
+msgid "Collage"
+msgstr "Collage"
+
 msgid "Title card"
 msgstr "Title card"
 
@@ -390,6 +393,9 @@ msgstr "Overlays cannot be combined without dropping one."
 msgid "The color change does not match."
 msgstr "The color change does not match."
 
+msgid "The speed ramp does not match."
+msgstr "The speed ramp does not match."
+
 msgid "Clip settings do not match."
 msgstr "Clip settings do not match."
 
@@ -556,14 +562,101 @@ msgstr "Color preview unavailable; try pausing or seeking again"
 msgid "Color still; transition colors approximate"
 msgstr "Color still; transition colors approximate"
 
+msgid "Fullscreen is too heavy with live color preview"
+msgstr "Fullscreen is too heavy with live color preview"
+
 msgid "Standard"
 msgstr "Standard"
+
+msgid "Edit"
+msgstr "Edit"
 
 msgid "Expert"
 msgstr "Expert"
 
+msgid "Creative"
+msgstr "Creative"
+
+msgid "Pro"
+msgstr "Pro"
+
+msgid "Color workspace"
+msgstr "Color workspace"
+
+msgid "Managed Color Workspace"
+msgstr "Managed Color Workspace"
+
+msgid "Managed SDR uses one serial grade for Creative and Pro. Convert only when you accept that appearance can change."
+msgstr "Managed SDR uses one serial grade for Creative and Pro. Convert only when you accept that appearance can change."
+
+msgid "Wrap legacy grade"
+msgstr "Wrap legacy grade"
+
+msgid "Convert to managed"
+msgstr "Convert to managed"
+
+msgid "Reset primaries"
+msgstr "Reset primaries"
+
+msgid "Exposure (stops)"
+msgstr "Exposure (stops)"
+
+msgid "Temperature"
+msgstr "Temperature"
+
+msgid "Tint"
+msgstr "Tint"
+
+msgid "Pivot"
+msgstr "Pivot"
+
+msgid "Whites"
+msgstr "Whites"
+
 msgid "Color editing mode"
 msgstr "Color editing mode"
+
+msgid "Looks and basic sliders. Same saved grade as Pro."
+msgstr "Looks and basic sliders. Same saved grade as Pro."
+
+msgid "HSL, wheels, and fine-tune. Same saved grade as Creative."
+msgstr "HSL, wheels, and fine-tune. Same saved grade as Creative."
+
+msgid "Creative and Pro edit the same grade. Switching modes never changes the picture."
+msgstr "Creative and Pro edit the same grade. Switching modes never changes the picture."
+
+msgid "Quick Looks"
+msgstr "Quick Looks"
+
+msgid "No color changes yet"
+msgstr "No color changes yet"
+
+msgid "Look: {name}"
+msgstr "Look: {name}"
+
+msgid "Manual sliders"
+msgstr "Manual sliders"
+
+msgid "Camera conversion on"
+msgstr "Camera conversion on"
+
+msgid "Creative LUT on"
+msgstr "Creative LUT on"
+
+msgid "HSL active"
+msgstr "HSL active"
+
+msgid "Color wheels active"
+msgstr "Color wheels active"
+
+msgid "Fine-tune active"
+msgstr "Fine-tune active"
+
+msgid "Sharpen or denoise on"
+msgstr "Sharpen or denoise on"
+
+msgid "Black-and-white ramp on"
+msgstr "Black-and-white ramp on"
 
 msgid "Camera profile & LUTs"
 msgstr "Camera profile & LUTs"
@@ -621,3 +714,621 @@ msgstr "The Story is empty. Add a photo, video, or title card before exporting."
 
 msgid "Original source unavailable for \"{clip}\". Reconnect its library or restore the file, then try again."
 msgstr "Original source unavailable for \"{clip}\". Reconnect its library or restore the file, then try again."
+
+msgid "Hold to compare"
+msgstr "Hold to compare"
+
+msgid "Pause outside loop blends. Hold with the mouse, Space or Enter. Technical conversion stays on."
+msgstr "Pause outside loop blends. Hold with the mouse, Space or Enter. Technical conversion stays on."
+
+msgid "Preparing comparison…"
+msgstr "Preparing comparison…"
+
+msgid "Before — technical conversion retained"
+msgstr "Before — technical conversion retained"
+
+msgid "Comparison unavailable. Release and try again."
+msgstr "Comparison unavailable. Release and try again."
+
+msgid "Speed ramp"
+msgstr "Speed ramp"
+
+msgid "Slow → Fast → Slow"
+msgstr "Slow → Fast → Slow"
+
+msgid "Fast → Slow → Fast"
+msgstr "Fast → Slow → Fast"
+
+msgid "Smooth Acceleration"
+msgstr "Smooth Acceleration"
+
+msgid "Smooth Deceleration"
+msgstr "Smooth Deceleration"
+
+msgid "Apply ramp"
+msgstr "Apply ramp"
+
+msgid "Applying a ramp replaces slow motion. Source audio is muted; music keeps playing."
+msgstr "Applying a ramp replaces slow motion. Source audio is muted; music keeps playing."
+
+msgid "Point"
+msgstr "Point"
+
+msgid "Time in clip (s)"
+msgstr "Time in clip (s)"
+
+msgid "Add point"
+msgstr "Add point"
+
+msgid "Remove point"
+msgstr "Remove point"
+
+msgid "Remove ramp"
+msgstr "Remove ramp"
+
+msgid "Drag points on the timeline or edit their values here. Removing the ramp returns to 1×."
+msgstr "Drag points on the timeline or edit their values here. Removing the ramp returns to 1×."
+
+msgid "Region"
+msgstr "Region"
+
+msgid "Add region"
+msgstr "Add region"
+
+msgid "Remove region"
+msgstr "Remove region"
+
+msgid "Region start (s)"
+msgstr "Region start (s)"
+
+msgid "Region end (s)"
+msgstr "Region end (s)"
+
+msgid "Drag a bar to move that region and its edges to resize it. A clip can have up to three regions. Playback outside every region is 1×. Arrow keys move the selected bar; Shift+arrows resize the end; Alt+arrows resize the start. Removing a region leaves the others unchanged. Removing the ramp returns to 1×."
+msgstr "Drag a bar to move that region and its edges to resize it. A clip can have up to three regions. Playback outside every region is 1×. Arrow keys move the selected bar; Shift+arrows resize the end; Alt+arrows resize the start. Removing a region leaves the others unchanged. Removing the ramp returns to 1×."
+
+msgid "Arrow keys move. Shift+arrows resize the end. Alt+arrows resize the start."
+msgstr "Arrow keys move. Shift+arrows resize the end. Alt+arrows resize the start."
+
+msgid "Timelapse"
+msgstr "Timelapse"
+
+msgid "Target duration (s)"
+msgstr "Target duration (s)"
+
+msgid "Speed multiplier"
+msgstr "Speed multiplier"
+
+msgid "Uses the trimmed source span. Allowed speeds are 1×–20×. Target duration and speed stay in sync."
+msgstr "Uses the trimmed source span. Allowed speeds are 1×–20×. Target duration and speed stay in sync."
+
+msgid "Applying Timelapse replaces slow motion with a flat speed ramp. Source audio is muted; soundtrack timing stays unchanged."
+msgstr "Applying Timelapse replaces slow motion with a flat speed ramp. Source audio is muted; soundtrack timing stays unchanged."
+
+msgid "Apply Timelapse"
+msgstr "Apply Timelapse"
+
+msgid "Applying Timelapse replaces the existing speed ramp. Continue?"
+msgstr "Applying Timelapse replaces the existing speed ramp. Continue?"
+
+msgid "This clip has a speed ramp. Apply will ask to replace it."
+msgstr "This clip has a speed ramp. Apply will ask to replace it."
+
+msgid "Turn off section repeat before applying Timelapse."
+msgstr "Turn off section repeat before applying Timelapse."
+
+msgid "Turn off Repeat to soundtrack before applying Timelapse."
+msgstr "Turn off Repeat to soundtrack before applying Timelapse."
+
+msgid "Enter a valid target duration or speed between 1× and 20×."
+msgstr "Enter a valid target duration or speed between 1× and 20×."
+
+msgid "About {frames} frames (~{duration} s) at 30 fps (Story grid may differ by one frame)."
+msgstr "About {frames} frames (~{duration} s) at 30 fps (Story grid may differ by one frame)."
+
+msgid "Allowed target for this clip: {min}–{max} s (up to {maxSpeed}×)."
+msgstr "Allowed target for this clip: {min}–{max} s (up to {maxSpeed}×)."
+
+msgid "Preview above 16× uses seek sampling (not continuous playbackRate); export uses the full speed."
+msgstr "Preview above 16× uses seek sampling (not continuous playbackRate); export uses the full speed."
+
+msgid "Source range changed. Re-enter Timelapse values."
+msgstr "Source range changed. Re-enter Timelapse values."
+
+msgid "Timelapse applied."
+msgstr "Timelapse applied."
+
+msgid "Scopes"
+msgstr "Scopes"
+
+msgid "Scope tools"
+msgstr "Scope tools"
+
+msgid "Scope type"
+msgstr "Scope type"
+
+msgid "Histogram"
+msgstr "Histogram"
+
+msgid "Waveform"
+msgstr "Waveform"
+
+msgid "RGB Parade"
+msgstr "RGB Parade"
+
+msgid "Vectorscope"
+msgstr "Vectorscope"
+
+msgid "Scope display"
+msgstr "Scope display"
+
+msgid "Show test pattern"
+msgstr "Show test pattern"
+
+msgid "Test pattern"
+msgstr "Test pattern"
+
+msgid "Color bars"
+msgstr "Color bars"
+
+msgid "Black"
+msgstr "Black"
+
+msgid "Mid gray"
+msgstr "Mid gray"
+
+msgid "Red"
+msgstr "Red"
+
+msgid "Green"
+msgstr "Green"
+
+msgid "Blue"
+msgstr "Blue"
+
+msgid "Test patterns only. Not a measurement of your media."
+msgstr "Test patterns only. Not a measurement of your media."
+
+msgid "Live scopes wait for a graded preview. Display pixels are not used as measurements. Saved grades and export stay unchanged."
+msgstr "Live scopes wait for a graded preview. Display pixels are not used as measurements. Saved grades and export stay unchanged."
+
+msgid "Live measurement for the selected clip."
+msgstr "Live measurement for the selected clip."
+
+msgid "No live scope tap yet"
+msgstr "No live scope tap yet"
+
+msgid "Dropped frames: {count}"
+msgstr "Dropped frames: {count}"
+
+msgid "Test pattern — not a media measurement"
+msgstr "Test pattern — not a media measurement"
+
+msgid "Live measurement"
+msgstr "Live measurement"
+
+msgid "Project composite tap"
+msgstr "Project composite tap"
+
+msgid "Downsampled measurement"
+msgstr "Downsampled measurement"
+
+msgid "Scopes never change the saved grade or export. Histogram uses 256 bins. Waveform and parade use Y′ / R′G′B′. Vectorscope uses BT.709 Cb/Cr."
+msgstr "Scopes never change the saved grade or export. Histogram uses 256 bins. Waveform and parade use Y′ / R′G′B′. Vectorscope uses BT.709 Cb/Cr."
+
+msgid "Playing looped; color file preview appears on pause"
+msgstr "Playing looped; color file preview appears on pause"
+
+msgid "Playing looped; HSL preview appears on pause"
+msgstr "Playing looped; HSL preview appears on pause"
+
+msgid "Playing looped; color grading preview appears on pause"
+msgstr "Playing looped; color grading preview appears on pause"
+
+msgid "Add sound effect"
+msgstr "Add sound effect"
+
+msgid "SFX"
+msgstr "SFX"
+
+msgid "Sound effects"
+msgstr "Sound effects"
+
+msgid "Sound effect"
+msgstr "Sound effect"
+
+msgid "Start on Story (s)"
+msgstr "Start on Story (s)"
+
+msgid "Source in (s)"
+msgstr "Source in (s)"
+
+msgid "Source out (s)"
+msgstr "Source out (s)"
+
+msgid "Could not save sound-effect settings."
+msgstr "Could not save sound-effect settings."
+
+msgid "This story already has 16 sound effects."
+msgstr "This story already has 16 sound effects."
+
+msgid "No sound effects yet"
+msgstr "No sound effects yet"
+
+msgid "Arrow keys move a sound effect. Shift+arrows resize its end. Alt+arrows resize its start."
+msgstr "Arrow keys move a sound effect. Shift+arrows resize its end. Alt+arrows resize its start."
+
+msgid "Choosing a sound effect needs the desktop app."
+msgstr "Choosing a sound effect needs the desktop app."
+
+msgid "SFX clips sit freely on the Story clock and mix with music. Loud stacks can clip — lower the volume. Source files stay unchanged."
+msgstr "SFX clips sit freely on the Story clock and mix with music. Loud stacks can clip — lower the volume. Source files stay unchanged."
+
+msgid "Blur dissolve"
+msgstr "Blur dissolve"
+
+msgid "Soft wipe left"
+msgstr "Soft wipe left"
+
+msgid "Soft wipe right"
+msgstr "Soft wipe right"
+
+msgid "Soft wipe up"
+msgstr "Soft wipe up"
+
+msgid "Soft wipe down"
+msgstr "Soft wipe down"
+
+msgid "Drone pack"
+msgstr "Drone pack"
+
+msgid "On"
+msgstr "On"
+
+msgid "Enable step"
+msgstr "Enable step"
+
+msgid "Step mix"
+msgstr "Step mix"
+
+msgid "Up"
+msgstr "Up"
+
+msgid "Down"
+msgstr "Down"
+
+msgid "No steps yet"
+msgstr "No steps yet"
+
+msgid "{count} steps · serial"
+msgstr "{count} steps · serial"
+
+msgid "steps · rev {rev}"
+msgstr "steps · rev {rev}"
+
+msgid "Serial steps need a managed grade"
+msgstr "Serial steps need a managed grade"
+
+msgid "Serial steps run once in order. Bypass and mix use the shared grade command path; parameter edits still save through the grade document."
+msgstr "Serial steps run once in order. Bypass and mix use the shared grade command path; parameter edits still save through the grade document."
+
+msgid "Serial grade steps"
+msgstr "Serial grade steps"
+
+msgid "Move up"
+msgstr "Move up"
+
+msgid "Move down"
+msgstr "Move down"
+
+msgid "Steps run once from top to bottom. Turn a step off or change its mix here. Slider values still save with the usual grade save."
+msgstr "Steps run once from top to bottom. Turn a step off or change its mix here. Slider values still save with the usual grade save."
+
+msgid "Used in Projects"
+msgstr "Used in Projects"
+
+msgid "Used in 1 project"
+msgstr "Used in 1 project"
+
+msgid "Used in %(count)s projects"
+msgstr "Used in %(count)s projects"
+
+msgid "Not used in any project."
+msgstr "Not used in any project."
+
+msgid "×%(count)s"
+msgstr "×%(count)s"
+
+msgid "Choose a layout, drag dividers in the preview, then add media to each cell."
+msgstr "Choose a layout, drag dividers in the preview, then add media to each cell."
+
+msgid "Layout preset"
+msgstr "Layout preset"
+
+msgid "Layout"
+msgstr "Layout"
+
+msgid "Pick where you want more cells (left, right, or bottom), drag dividers to fine-tune, then add media. Click a cell to grade it."
+msgstr "Pick where you want more cells (left, right, or bottom), drag dividers to fine-tune, then add media. Click a cell to grade it."
+
+msgid "Or select a cell and split it left/right or top/bottom to build your own layout."
+msgstr "Or select a cell and split it left/right or top/bottom to build your own layout."
+
+msgid "Side by side"
+msgstr "Side by side"
+
+msgid "More on the left"
+msgstr "More on the left"
+
+msgid "More on the right"
+msgstr "More on the right"
+
+msgid "2×2 grid"
+msgstr "2×2 grid"
+
+msgid "More on top and bottom"
+msgstr "More on top and bottom"
+
+msgid "More in the middle"
+msgstr "More in the middle"
+
+msgid "Three left, two right"
+msgstr "Three left, two right"
+
+msgid "Split left / right"
+msgstr "Split left / right"
+
+msgid "Split top / bottom"
+msgstr "Split top / bottom"
+
+msgid "Studio collage framing"
+msgstr "Studio collage framing"
+
+msgid "Pan (drag)"
+msgstr "Pan (drag)"
+
+msgid "Zoom (mouse wheel)"
+msgstr "Zoom (mouse wheel)"
+
+msgid "Framing shortcuts saved on this device."
+msgstr "Framing shortcuts saved on this device."
+
+msgid "Drag in the selected cell to move the crop. Mouse wheel zooms. Change modifier keys under Settings → Studio collage framing."
+msgstr "Drag in the selected cell to move the crop. Mouse wheel zooms. Change modifier keys under Settings → Studio collage framing."
+
+msgid "Aspect"
+msgstr "Aspect"
+
+msgid "Gap (px)"
+msgstr "Gap (px)"
+
+msgid "Gap between cells in pixels"
+msgstr "Gap between cells in pixels"
+
+msgid "Collage background color"
+msgstr "Collage background color"
+
+msgid "Collage duration in seconds"
+msgstr "Collage duration in seconds"
+
+msgid "Selected cell"
+msgstr "Selected cell"
+
+msgid "Split horizontally"
+msgstr "Split horizontally"
+
+msgid "Split vertically"
+msgstr "Split vertically"
+
+msgid "Remove cell"
+msgstr "Remove cell"
+
+msgid "Empty cell"
+msgstr "Empty cell"
+
+msgid "Could not save collage."
+msgstr "Could not save collage."
+
+msgid "From library"
+msgstr "From library"
+
+msgid "From this computer"
+msgstr "From this computer"
+
+msgid "Clear media"
+msgstr "Clear media"
+
+msgid "Fit"
+msgstr "Fit"
+
+msgid "Fill"
+msgstr "Fill"
+
+msgid "Zoom"
+msgstr "Zoom"
+
+msgid "Pan X"
+msgstr "Pan X"
+
+msgid "Pan Y"
+msgstr "Pan Y"
+
+msgid "Choose from library"
+msgstr "Choose from library"
+
+msgid "Select photos and videos. They fill empty cells in order, or replace the selected cell first."
+msgstr "Select photos and videos. They fill empty cells in order, or replace the selected cell first."
+
+msgid "Select photos and videos, then confirm with Add to collage. They fill empty cells in order, or replace the selected cell first."
+msgstr "Select photos and videos, then confirm with Add to collage. They fill empty cells in order, or replace the selected cell first."
+
+msgid "Filter"
+msgstr "Filter"
+
+msgid "No matching photos or videos."
+msgstr "No matching photos or videos."
+
+msgid "No photos or videos in the library yet."
+msgstr "No photos or videos in the library yet."
+
+msgid "Library media"
+msgstr "Library media"
+
+msgid "Add to collage"
+msgstr "Add to collage"
+
+msgid "Choose a layout, drag dividers in the preview, then add media to each cell. Click a cell to grade it with HSL, Looks, or LUTs."
+msgstr "Choose a layout, drag dividers in the preview, then add media to each cell. Click a cell to grade it with HSL, Looks, or LUTs."
+
+msgid "Photo-only collages: export a PNG or JPEG here. Story export always makes an MP4 of the whole memory."
+msgstr "Photo-only collages: export a PNG or JPEG here. Story export always makes an MP4 of the whole memory."
+
+msgid "Export still (PNG/JPEG)"
+msgstr "Export still (PNG/JPEG)"
+
+msgid "Stacks photos side by side or top to bottom. For a 2×2 grid, video cells, or color grades, use Studio → Collage."
+msgstr "Stacks photos side by side or top to bottom. For a 2×2 grid, video cells, or color grades, use Studio → Collage."
+
+msgid "Media"
+msgstr "Media"
+
+msgid "Cell fit mode"
+msgstr "Cell fit mode"
+
+msgid "Cell zoom"
+msgstr "Cell zoom"
+
+msgid "Cell pan horizontal"
+msgstr "Cell pan horizontal"
+
+msgid "Cell pan vertical"
+msgstr "Cell pan vertical"
+
+msgid "Filter library media"
+msgstr "Filter library media"
+
+msgid "Missing media"
+msgstr "Missing media"
+
+msgid "Native file picker needs the desktop app."
+msgstr "Native file picker needs the desktop app."
+
+msgid "Select at least one photo or video."
+msgstr "Select at least one photo or video."
+
+msgid "Still export"
+msgstr "Still export"
+
+msgid "Format"
+msgstr "Format"
+
+msgid "Collage still export format"
+msgstr "Collage still export format"
+
+msgid "Export still"
+msgstr "Export still"
+
+msgid "Could not export collage."
+msgstr "Could not export collage."
+
+msgid "Collage export cancelled."
+msgstr "Collage export cancelled."
+
+msgid "collage"
+msgstr "collage"
+
+msgid "A collage source is unavailable. Reconnect or replace it and try again."
+msgstr "A collage source is unavailable. Reconnect or replace it and try again."
+
+msgid "A collage source could not be rendered. Check or replace it and try again."
+msgstr "A collage source could not be rendered. Check or replace it and try again."
+
+msgid "Could not publish the collage export safely."
+msgstr "Could not publish the collage export safely."
+
+msgid "Collage media changed while reading video metadata. Try again."
+msgstr "Collage media changed while reading video metadata. Try again."
+
+msgid "Editing focus"
+msgstr "Editing focus"
+
+msgid "Photo editing focus"
+msgstr "Photo editing focus"
+
+msgid "Story timeline focus"
+msgstr "Story timeline focus"
+
+msgid "Export Story MP4"
+msgstr "Export Story MP4"
+
+msgid "Export photo (JPG/PNG)"
+msgstr "Export photo (JPG/PNG)"
+
+msgid "Switch to Story for the timeline and MP4 export. Photo grades stay on this clip."
+msgstr "Switch to Story for the timeline and MP4 export. Photo grades stay on this clip."
+
+msgid "Photo focus: timeline hidden — use Image tools. Export photo (JPG/PNG) is in the top bar for single-photo projects."
+msgstr "Photo focus: timeline hidden — use Image tools. Export photo (JPG/PNG) is in the top bar for single-photo projects."
+
+msgid "Exports this photo at original size with its color grade, selections, and privacy masks. The library file stays unchanged. Story export still makes an MP4 of the whole memory."
+msgstr "Exports this photo at original size with its color grade, selections, and privacy masks. The library file stays unchanged. Story export still makes an MP4 of the whole memory."
+
+msgid "Active selection is the one bound under Bind to step. Draw brush paints that selection on the preview."
+msgstr "Active selection is the one bound under Bind to step. Draw brush paints that selection on the preview."
+
+msgid "Selection bindings"
+msgstr "Selection bindings"
+
+msgid "Active · {id} on {step} · rev {rev}"
+msgstr "Active · {id} on {step} · rev {rev}"
+
+msgid "{id} → {step}"
+msgstr "{id} → {step}"
+
+msgid "{id} (not bound)"
+msgstr "{id} (not bound)"
+
+msgid "Exposure value"
+msgstr "Exposure value"
+
+msgid "Temperature value"
+msgstr "Temperature value"
+
+msgid "Tint value"
+msgstr "Tint value"
+
+msgid "Contrast value"
+msgstr "Contrast value"
+
+msgid "Pivot value"
+msgstr "Pivot value"
+
+msgid "Saturation value"
+msgstr "Saturation value"
+
+msgid "Blacks value"
+msgstr "Blacks value"
+
+msgid "Shadows value"
+msgstr "Shadows value"
+
+msgid "Highlights value"
+msgstr "Highlights value"
+
+msgid "Whites value"
+msgstr "Whites value"
+
+msgid "Lift value"
+msgstr "Lift value"
+
+msgid "Gamma value"
+msgstr "Gamma value"
+
+msgid "Gain value"
+msgstr "Gain value"
+
+msgid "Offset value"
+msgstr "Offset value"
+
+msgid "Not enough temporary disk space. Free up space and try again."
+msgstr "Not enough temporary disk space. Free up space and try again."

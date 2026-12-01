@@ -146,11 +146,13 @@ professional video-editing knowledge.
 | Responsibility | Status |
 |----------------|--------|
 | Select media / add to Studio | **Available now** |
+| Browse Edit in Studio (multi-select → new or existing project; optional collage seed; selection preserved on chooser retry) | **Available now** (current Browse page only; empty projects offer a skippable Normal / Collage start; collage cells reuse Color Workspace grades; synthetic journey gate in `tests/test_creator_journey.py`; WebView2/packaged E2E NOT_RUN) |
 | Arrange order | **Available now** |
 | Estimated runtime (photo duration planning) | **Available now** |
 | Persisted Studio project title (non-destructive project/clip model) | **Available now** |
 | Multiple local Studio projects (browser, switch, rename, delete) | **Available now** |
 | Creator Studio layout (preview, Story track, inspector) | **Available now** (UI foundation) |
+| Adaptive Photo / Story editing focus | **Available now** (per-project Photo vs Story toggle; Photo collapses timeline chrome and opens Image tools; JPG/PNG still export lives in the Studio top bar when the project has exactly one photo clip; Story keeps the full timeline and MP4 export; preference is stored locally and does not auto-switch merely because another clip was added; adding media keeps each clip’s managed grade/selections on that clip; one project model, no separate Photo Project or duplicate grade store) |
 | Time-based Story canvas (Fit to story / zoom, shared ruler and playhead) | **Available now** (UI state only; not a professional NLE) |
 | Synced Story preview (playhead ↔ active clip ↔ media) | **Available now** |
 | Simple video Cut (split Story item at playhead; source in/out offsets) | **Available now** |
@@ -163,12 +165,12 @@ professional video-editing knowledge.
 | Basic per-clip image adjustment (brightness, contrast, saturation, warmth) | **Available now** (photo and video clips; preview approximates export; not a color grade) |
 | Eight-range HSL colour mixer (Hue, Saturation, Luminance) | **Available now** (red, orange, yellow, green, aqua, blue, purple, magenta; smooth hue boundaries; neutral defaults and resets; per-clip persistence; generated LUT shared by pause/scrub stills, optional playback proxy, and MP4 export; playback may omit HSL and says so; not colour wheels, curves, sky masks, or AI masking) || Eight-range HSL colour mixer (Hue, Saturation, Luminance) | **Available now** (red, orange, yellow, green, aqua, blue, purple, magenta; smooth hue boundaries; neutral defaults and resets; per-clip persistence; generated LUT shared by pause/scrub stills, optional playback proxy, and MP4 export; playback may omit HSL and says so; not colour wheels, curves, sky masks, or AI masking) |
 | Three colour wheels for shadows, midtones, and highlights | **Available now** (draggable points; angle sets hue, distance sets strength; centre is neutral; per-wheel reset; per-clip persistence; generated LUT shared by pause/scrub stills, optional playback proxy, and MP4 export; combines with HSL, Looks, LUTs, and global image adjustments; not curves, sky masks, AI grading, or glow) |
-| Local `.cube` LUT + confirmed D-Log M conversion | **Available now** (user-supplied LUT only; never auto from SRT; pause/scrub shows a rendered still with the same grade+LUT path as export; playback may omit the LUT and says so; export always applies it) |
+| Local `.cube` LUT + confirmed D-Log M conversion | **Available now** (user-supplied LUT only; never auto from SRT; pause/scrub shows a rendered still with the same grade+LUT path as export; JPG/PNG photos retain cached graded stills during playback and in both crossfade layers; video playback may omit the LUT and says so; export always applies it) |
 | Central LUT library (Settings + Studio picker) | **Available now** (display names, SHA-256 dedup, rename; delete blocked when any Studio clip uses the file; shared `/api/luts` for future photo detail; no marketplace) |
 | Quick Looks + show-original compare | **Available now** (named presets replace basic sliders; compare is preview-only and does not change saved grades) |
 | Advanced tonal (highlights / shadows / blacks) | **Available now** (restrained; does not recover clipped data; preview approximates; Fine-tune accordion, closed by default) |
 | Local sharpen + denoise | **Available now** (default off; restrained FFmpeg filters; preview approximates; with tonal controls under Fine-tune) |
-| Image tab accordion (Look & color / Fine-tune / Color profiles & LUTs) | **Available now** (Look & color open by default; technical LUT and D-Log M controls stay under Color profiles & LUTs) |
+| Image tab accordion (Look & color / Fine-tune / Color profiles & LUTs) | **Available now** (Creative and Pro views over the same grade; Look & color open by default; HSL and wheels collapsed until opened in Pro; technical LUT and D-Log M controls stay under Camera profile & LUTs) |
 | Video saturation ramp (color toward black and white) | **Available now** (one linear range per video clip; start and end time; 100% keeps the current grade and 0% is black and white; preview approximates export; not a keyframe editor) |
 | Timed text, shape, and image overlays | **Available now** (up to 8 per photo or video clip; None / Fade in / Fade out / Slide in; preview approximates export; not a motion tracker) |
 | Rectangular privacy masks (blur, pixelate) | **Available now** (up to 8; rectangular, not tracking; on a video clip each mask is a timed bar on the one Effekt lane and is off outside that bar; photos have no Effekt lane; preview matches the MP4) |
@@ -176,14 +178,22 @@ professional video-editing knowledge.
 | Flight map overlay | **Available now** (optional per photo or video clip; route and moving marker from GPS already stored; OpenStreetMap tiles when they can be fetched and cached locally, otherwise a plain panel; tiles are not bundled; drag and resize inside the picture; empty state without GPS; preview and MP4) |
 | Optional telemetry HUD | **Available now** (one preset on a video clip when a sibling DJI SRT has timed cues; elapsed source time and relative altitude; speed and home distance stay unavailable; preview and MP4; not a goggles display or tracking) |
 | Slow motion on a selected video section (0.5×, 0.25×, or 1× to reset) | **Available now** (a Verlangsamen bar on the one Effekt lane; 0.5× or 0.25× only inside the bar; removing the bar returns that range to 1×; preview and MP4 match; source audio on a slowed bar is muted; not optical-flow interpolation or fast-forward) |
+| Source-anchored speed ramps | **Available now** (0.25×–20×; compact curve + presets; edge-drag the Effekt-lane bar to a shorter source span with 1× outside; seek-sampled preview above 16×) |
+| Timelapse / target duration | **Available now** (target duration or 1×–20× speed with explicit Apply; the Apply replaces slow motion with a flat speed ramp, mutes source audio and keeps soundtrack timing; conflict blocking against existing ramps, repeats and loop with understandable messages; approximate Inspector frame estimate; seek-sampled preview above 16×; not a second timing model) |
 | Transition markers (Cut, Fade through black, Crossfade) | **Available now** (preview + MP4; duration 0.1–2.0 s; labeled boundary overlays) |
 | Inspector object heading, selection vs playhead-active, tabs, resizable width | **Available now** (Clip, Image, Effects, and Overlays group the existing controls; the inspector, the media browser, and the Story tracks can be dragged and the size is kept in this browser; not a professional NLE) |
 | Title Cards | **Available now** (generated Story items: title, optional subtitle, duration, dark/light/accent; preview + MP4) |
+| Studio Collage Composer | **Available now** (one Story item with a recursive split layout; library + desktop photos/videos; fit/fill/zoom/pan; per-leaf Color Workspace grades; composed preview stills and multi-video play with a 4-video cap then still fallback; hold last frame; muted collage audio; PNG/JPEG still export and MP4 Story export via the existing encoder; does not modify Image Composer / `photo_combine`; no motion slide-in/out collages) |
 | Optional sequential soundtrack playlist (up to 8 local songs; per-song volume/fades; project-level lead-in; loop when N=1) | **Available now** (preview + MP4 export; desktop picker; the whole bed can start later with silence before it; coverage spans on the Story time canvas) |
 | Local MP4 export (configurable resolution up to source max) | **Available now** (desktop save dialog; suggested filename includes the selected resolution, e.g. `_1080p` or `_4k`, and stays put once edited; Standard / High / Best quality next to resolution, High by default; optional music mix; photo-only stories at 720/1080; Cancel export stops the running encode and leaves existing files in place) |
+| Studio photo still export (single-photo project) | **Available now** (JPG/PNG at original size by default from the Studio top bar when the project has exactly one photo clip; includes managed spatial grades/selections and rectangular privacy masks; Story MP4 export unchanged; library file never modified) |
 | Open / reveal exported MP4 after success | **Available now** (Windows desktop; process-local last export) |
 | Limited color points on the Studio effect lane (presets + manual, up to 8 linear points for exposure/contrast/saturation/warmth and creative LUT strength; #211) | **Available now** (pause/scrub LUT stills; color bar + Vorlagen/Manuell including color-file fade; not a general NLE keyframe editor) |
-| Further light editing (curves, freeform masks, general keyframes, tracking), extra transition types | **Later** |
+| Managed polygon spatial selections (straight segments, feather, invert; Studio draw + grade API; not AI freistellung) | **Available now** |
+| Named Inspector mask list with preview-only overlay | **Available now** (rename/select/hide/delete; overlay never exports) |
+| On-canvas polygon geometry edit (vertex drag, edge insert, remove, whole-mask move) | **Available now** |
+| Local offline object proposal (click subject → classical flood-fill polygon; multi-seed Shift+click; refinable; no cloud/model download) | **Available now** (not AI freistellung; photo clips) |
+| Further light editing (curves, privacy freeform masks, general keyframes, tracking), extra transition types | **Later** |
 | Independent per-song placement, trimming, or waveforms | **Later** |
 
 ### 4. Share
@@ -196,7 +206,9 @@ Sharing is the final step of the journey.
 |---------|--------|
 | Local file / folder | **Available now** (media on disk; spot GeoJSON download) |
 | Simple Studio MP4 export | **Available now** (local file; resolution and quality choice; optional music) |
-| One photo or video from its detail page | **Available now** (local file only: best quality, or a WhatsApp, Instagram, or TikTok preset; nothing is uploaded or posted; a photo stays an image and a video stays an MP4) |
+| One photo or video from its detail page | **Available now** (local file only; photos: Original / Print / Social / Custom with output width × height before export and an optional print-size PPI helper; videos: Best or social MP4 presets; nothing is uploaded or posted) |
+| Combine images (detail Image tab) | **Available now** (2…N library photos; horizontal or vertical; native sizes with cross-axis centering; optional spacing; PNG/JPEG; originals unchanged; resource limits refuse oversized compositions) |
+| Studio collage still / MP4 export | **Available now** (PNG/JPEG from the collage compositor; MP4 as a muted Story segment with the same layout/grade path; originals unchanged) |
 | Open video / Show in folder after Studio export | **Available now** (Windows desktop; also after a detail-page export) |
 | WhatsApp, Signal, LinkedIn, Reddit, YouTube, … | **Later** destinations after a local export exists |
 | itch.io Windows convenience build | **Later** (butler process documented for a Draft/Restricted test; no public paid launch; no in-app updater; ZIP copies do not auto-update) |
@@ -265,25 +277,37 @@ See `README.md` for the detailed feature status table. In short:
   picture. Info holds the date, drone, and the other file facts together with
   rating, tags, notes, albums, rename, and flow merge. Studio sits in Share.
   Photo Look & color (Studio Quick Looks, four basic sliders, show-original
-  compare) and Fine-tune tonals sit in Image with the Studio grade math. Export
-  sits in its own tab (preset, JPEG or PNG, and the export action). The map, coordinates, and spot download sit in Location when
+  compare), Fine-tune tonals, the eight-range HSL mixer (with numeric inputs),
+  colour wheels, and shared LUT picker sit in Image using the same Studio
+  color builders as Story clips (no second engine; no timeline). Advanced color
+  uses a server still preview that matches still export. An optional Managed
+  Color Workspace wrap/convert gate is available when canonical writes are
+  enabled; masks, scopes, and animation stay in Studio. **Combine images**
+  joins several library photos into one file. Export sits in its own tab
+  (photo profiles or video presets, JPEG or PNG where supported, and the
+  export action). The map, coordinates, and spot download sit in Location when
   GPS exists; without GPS that tab stays hidden. One panel at a time. A video
   has no Image tab. Tab order is Info, Location, Share, Image, Export.
-- **Detail-page export:** one photo or one video as a local file (best quality, or a
-  WhatsApp, Instagram, or TikTok preset). Nothing is uploaded or posted. A photo
-  stays an image. Studio Quick Looks and the Image-tab grade (brightness,
-  contrast, saturation, warmth, fine-tune tonals; −100…100, neutral 0) use the
-  Studio adjustment math and are applied by the Export tab. Neutral keeps today's
-  file, including a best-quality copy of the original bytes when that is the
-  current result. A moved slider or look grades the pixels and then applies the
-  preset. The library file is not modified. Preview approximates the exported
-  picture the same way Studio preview does (show-original is preview-only). The
-  grade is saved on that photo and stays after leaving the page, restarting, and
-  a rescan that can match the same file. Reset returns it to neutral. Best
-  quality can be saved as JPEG or PNG. A neutral JPEG best-quality export still
-  copies the original bytes when that is today's result. PNG and a moved slider
-  re-encode. A video stays an MP4 from the Studio encoder and does not get these
-  sliders.
+- **Detail-page export:** one photo or one video as a local file. Nothing is
+  uploaded or posted. A photo stays an image with clear profiles: Original
+  quality, High quality / Print, Social media (WhatsApp / Instagram / TikTok),
+  and Custom. Final width × height is shown before export. Print can show an
+  optional effective-PPI helper for a chosen paper size (guidance only; no
+  upscaling). Custom resizes inside the source pixel box (no upscale) with
+  optional JPEG quality. Studio Quick Looks and the Image-tab grade (brightness,
+  contrast, saturation, warmth, fine-tune tonals; −100…100, neutral 0) plus
+  HSL, colour wheels, and LUT use the shared Studio color stack and are
+  applied by the Export tab. Neutral Original /
+  Print may byte-copy only when the chosen JPEG or PNG matches the source
+  container and location checks pass (EXIF GPS, common XMP/GPS markers, and a
+  bounded file scan; unreadable metadata fails closed). Graded exports and
+  location-bearing files re-encode as 8-bit RGB without source location tags.
+  An explicit JPEG or PNG choice always produces that format. The library file
+  is not modified. Preview approximates the exported picture the same way Studio
+  preview does (show-original is preview-only). The grade is saved on that photo
+  and stays after leaving the page, restarting, and a rescan that can match the
+  same file. Reset returns it to neutral. A video stays an MP4 from the Studio
+  encoder and does not get these photo profiles or sliders.
 - **Studio:** local project browser and switcher over `studio_projects` /
   `studio_clips` (create, open, rename, delete; last-opened restored). Creator
   Studio UI (browser, preview, transport, Story track, soundtrack playlist, inspector,

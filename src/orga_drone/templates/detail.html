@@ -422,6 +422,32 @@
           <button type="submit">{{ _('Add to Studio') }}</button>
         </form>
       {% endif %}
+      <div class="studio-project-usage" id="detail-project-usage">
+        <h3>{{ _('Used in Projects') }}</h3>
+        {% if media_project_usage %}
+          <p class="hint" id="detail-project-usage-summary">
+            {% if media_project_usage|length == 1 %}
+              {{ _('Used in 1 project') }}
+            {% else %}
+              {{ _('Used in %(count)s projects')|format(count=media_project_usage|length) }}
+            {% endif %}
+          </p>
+          <ul class="album-membership project-usage-list">
+            {% for usage in media_project_usage %}
+            <li>
+              <a href="/studio?project_id={{ usage.id }}">{{ usage.title }}</a>
+              {% if usage.clip_count > 1 %}
+              <span class="muted">{{ _('×%(count)s')|format(count=usage.clip_count) }}</span>
+              {% elif usage.clip_count == 0 and usage.has_original %}
+              <span class="muted">{{ _('Full recording') }}</span>
+              {% endif %}
+            </li>
+            {% endfor %}
+          </ul>
+        {% else %}
+          <p class="hint">{{ _('Not used in any project.') }}</p>
+        {% endif %}
+      </div>
     </div>
     </div>
 
@@ -429,15 +455,20 @@
     <div class="detail-actions-panel" id="detail-panel-image" role="tabpanel"
          data-detail-tab-panel="image" aria-labelledby="detail-tab-image" hidden>
       <div class="action-form studio-image-panel" id="detail-image-adjust"
+           data-media-id="{{ item.id }}"
            data-quick-looks-model='{{ quick_looks_model|tojson }}'
            data-photo-look="{{ photo_look|e }}"
+           data-photo-color='{{ photo_color|tojson }}'
            data-look-custom="{{ _('Custom')|e }}"
            data-look-natural="{{ _('Natural')|e }}"
            data-look-cinematic="{{ _('Cinematic')|e }}"
            data-look-golden-hour="{{ _('Golden Hour')|e }}"
            data-look-vibrant="{{ _('Vibrant')|e }}"
            data-look-cool="{{ _('Cool')|e }}"
-           data-look-black-and-white="{{ _('Black & White')|e }}">
+           data-look-black-and-white="{{ _('Black & White')|e }}"
+           data-msg-wrap="{{ _('Legacy grade wrapped. Convert to edit managed tools.')|e }}"
+           data-msg-managed="{{ _('Managed Color Workspace active on this photo.')|e }}"
+           data-msg-convert-confirm="{{ _('Convert to managed Color Workspace? Appearance can change.')|e }}">
         {% if photo_src %}
         <img id="detail-export-grade-preview" class="detail-export-grade-preview"
              src="{{ photo_src }}" alt="">
@@ -527,9 +558,151 @@
             <input type="range" id="detail-adjust-blacks" min="-100" max="100" step="1" value="0"
                    aria-label="{{ _('Blacks') }}">
           </label>
-          <p class="hint">{{ _('Sharpen, denoise, and color files stay in Studio for Story clips.') }}</p>
+          <p class="hint">{{ _('Sharpen and denoise stay in Studio for Story clips.') }}</p>
         </details>
-        <p class="hint">{{ _('Saved on this photo only. The library file stays unchanged. Preview approximates the exported picture.') }}</p>
+        <details id="detail-image-section-hsl" class="studio-image-section" open>
+          <summary>{{ _('HSL color mixer') }}</summary>
+          <div id="detail-hsl" data-media-id="{{ item.id }}">
+            <div class="studio-hsl-swatches" role="tablist" aria-label="{{ _('Color range') }}">
+              <button type="button" class="studio-hsl-swatch is-active" data-detail-hsl-range="red"
+                      style="--hsl-swatch: #e5484d" role="tab" aria-selected="true"
+                      title="{{ _('Red') }}" aria-label="{{ _('Red') }}"></button>
+              <button type="button" class="studio-hsl-swatch" data-detail-hsl-range="orange"
+                      style="--hsl-swatch: #f76b15" role="tab" aria-selected="false"
+                      title="{{ _('Orange') }}" aria-label="{{ _('Orange') }}"></button>
+              <button type="button" class="studio-hsl-swatch" data-detail-hsl-range="yellow"
+                      style="--hsl-swatch: #f5d90a" role="tab" aria-selected="false"
+                      title="{{ _('Yellow') }}" aria-label="{{ _('Yellow') }}"></button>
+              <button type="button" class="studio-hsl-swatch" data-detail-hsl-range="green"
+                      style="--hsl-swatch: #30a46c" role="tab" aria-selected="false"
+                      title="{{ _('Green') }}" aria-label="{{ _('Green') }}"></button>
+              <button type="button" class="studio-hsl-swatch" data-detail-hsl-range="aqua"
+                      style="--hsl-swatch: #00a2c7" role="tab" aria-selected="false"
+                      title="{{ _('Aqua') }}" aria-label="{{ _('Aqua') }}"></button>
+              <button type="button" class="studio-hsl-swatch" data-detail-hsl-range="blue"
+                      style="--hsl-swatch: #3e63dd" role="tab" aria-selected="false"
+                      title="{{ _('Blue') }}" aria-label="{{ _('Blue') }}"></button>
+              <button type="button" class="studio-hsl-swatch" data-detail-hsl-range="purple"
+                      style="--hsl-swatch: #8e4ec6" role="tab" aria-selected="false"
+                      title="{{ _('Purple') }}" aria-label="{{ _('Purple') }}"></button>
+              <button type="button" class="studio-hsl-swatch" data-detail-hsl-range="magenta"
+                      style="--hsl-swatch: #d6409f" role="tab" aria-selected="false"
+                      title="{{ _('Magenta') }}" aria-label="{{ _('Magenta') }}"></button>
+            </div>
+            <p class="hint">{{ _('Adjust one color range without changing the others. Neutral values leave the picture unchanged.') }}</p>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span class="studio-image-adjust-label"><span>{{ _('Hue') }}</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" id="detail-hsl-hue" min="-100" max="100" step="1" value="0" aria-label="{{ _('Hue') }}">
+                <input type="number" id="detail-hsl-hue-number" class="studio-slider-number-input"
+                       min="-100" max="100" step="1" value="0" inputmode="numeric"
+                       aria-label="{{ _('Hue value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span class="studio-image-adjust-label"><span>{{ _('Saturation') }}</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" id="detail-hsl-saturation" min="-100" max="100" step="1" value="0" aria-label="{{ _('Saturation') }}">
+                <input type="number" id="detail-hsl-saturation-number" class="studio-slider-number-input"
+                       min="-100" max="100" step="1" value="0" inputmode="numeric"
+                       aria-label="{{ _('Saturation value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span class="studio-image-adjust-label"><span>{{ _('Luminance') }}</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" id="detail-hsl-luminance" min="-100" max="100" step="1" value="0" aria-label="{{ _('Luminance') }}">
+                <input type="number" id="detail-hsl-luminance-number" class="studio-slider-number-input"
+                       min="-100" max="100" step="1" value="0" inputmode="numeric"
+                       aria-label="{{ _('Luminance value') }}">
+              </div>
+            </label>
+            <div class="studio-hsl-actions">
+              <button type="button" class="button ghost" id="detail-hsl-reset">{{ _('Reset this color') }}</button>
+              <button type="button" class="button ghost" id="detail-hsl-reset-all">{{ _('Reset all HSL') }}</button>
+            </div>
+          </div>
+        </details>
+        <details id="detail-image-section-color-wheels" class="studio-image-section">
+          <summary>{{ _('Color Grading') }}</summary>
+          <div id="detail-color-wheels">
+            <p class="hint">{{ _('Drag the point in each wheel. The centre is neutral; the angle sets the hue direction and the distance sets the strength.') }}</p>
+            <div class="studio-color-wheel-grid">
+              <div class="studio-color-wheel-field">
+                <div class="studio-color-wheel" id="detail-color-wheel-shadows" data-detail-color-wheel="shadows"
+                     role="slider" tabindex="0" aria-label="{{ _('Shadows') }}"
+                     aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
+                  <span class="studio-color-wheel-point" id="detail-color-wheel-point-shadows" aria-hidden="true"></span>
+                </div>
+                <div class="studio-color-wheel-caption">
+                  <span>{{ _('Shadows') }}</span>
+                  <button type="button" class="button ghost studio-color-wheel-reset"
+                          id="detail-color-wheel-reset-shadows"
+                          title="{{ _('Reset') }}" aria-label="{{ _('Reset') }} {{ _('Shadows') }}">↺</button>
+                </div>
+              </div>
+              <div class="studio-color-wheel-field">
+                <div class="studio-color-wheel" id="detail-color-wheel-midtones" data-detail-color-wheel="midtones"
+                     role="slider" tabindex="0" aria-label="{{ _('Midtones') }}"
+                     aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
+                  <span class="studio-color-wheel-point" id="detail-color-wheel-point-midtones" aria-hidden="true"></span>
+                </div>
+                <div class="studio-color-wheel-caption">
+                  <span>{{ _('Midtones') }}</span>
+                  <button type="button" class="button ghost studio-color-wheel-reset"
+                          id="detail-color-wheel-reset-midtones"
+                          title="{{ _('Reset') }}" aria-label="{{ _('Reset') }} {{ _('Midtones') }}">↺</button>
+                </div>
+              </div>
+              <div class="studio-color-wheel-field">
+                <div class="studio-color-wheel" id="detail-color-wheel-highlights" data-detail-color-wheel="highlights"
+                     role="slider" tabindex="0" aria-label="{{ _('Highlights') }}"
+                     aria-valuemin="0" aria-valuemax="1" aria-valuenow="0">
+                  <span class="studio-color-wheel-point" id="detail-color-wheel-point-highlights" aria-hidden="true"></span>
+                </div>
+                <div class="studio-color-wheel-caption">
+                  <span>{{ _('Highlights') }}</span>
+                  <button type="button" class="button ghost studio-color-wheel-reset"
+                          id="detail-color-wheel-reset-highlights"
+                          title="{{ _('Reset') }}" aria-label="{{ _('Reset') }} {{ _('Highlights') }}">↺</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+        <details id="detail-image-section-lut" class="studio-image-section">
+          <summary>{{ _('Color file (LUT)') }}</summary>
+          <label class="studio-inspector-field" for="detail-color-lut">
+            <span>{{ _('LUT') }}</span>
+            <select id="detail-color-lut" aria-label="{{ _('LUT') }}">
+              <option value="">{{ _('None') }}</option>
+            </select>
+          </label>
+          <p class="hint">{{ _('Uses the shared LUT library. Source media stays unchanged.') }}</p>
+        </details>
+        <div class="studio-hsl-actions" id="detail-color-history">
+          <button type="button" class="button ghost" id="detail-color-undo" disabled>{{ _('Undo') }}</button>
+          <button type="button" class="button ghost" id="detail-color-redo" disabled>{{ _('Redo') }}</button>
+        </div>
+        <details id="detail-image-section-managed" class="studio-image-section" data-detail-managed-panel>
+          <summary>{{ _('Managed Color Workspace') }}</summary>
+          <p class="hint">{{ _('Optional. Wrap this photo grade, then convert to managed SDR. Masks, scopes, and animation stay in Studio.') }}</p>
+          <p class="meta-line" data-detail-managed-status role="status" aria-live="polite"></p>
+          <div class="studio-hsl-actions">
+            <button type="button" class="button ghost" data-detail-managed-wrap>{{ _('Wrap legacy grade') }}</button>
+            <button type="button" class="button ghost" data-detail-managed-convert hidden>{{ _('Convert to managed') }}</button>
+          </div>
+          <div data-detail-managed-editor hidden></div>
+        </details>
+        <p class="hint">{{ _('Saved on this photo only. The library file stays unchanged. Advanced color uses a server preview that matches export.') }}</p>
+      </div>
+      <div class="action-form photo-combine-entry" id="detail-photo-combine-entry">
+        <p class="studio-inspector-kind">{{ _('Combine images') }}</p>
+        <p class="hint">{{ _('Stacks photos side by side or top to bottom. For a 2×2 grid, video cells, or color grades, use Studio → Collage.') }}</p>
+        <p class="hint">{{ _('Join several library photos into one file. Originals stay unchanged; adjustments on this photo are not applied.') }}</p>
+        <button type="button" class="button" id="detail-photo-combine-open"
+                aria-haspopup="dialog"
+                aria-controls="detail-photo-combine-dialog">{{ _('Combine images') }}</button>
       </div>
     </div>
     {% endif %}
@@ -564,17 +737,29 @@
          data-preset-whatsapp="{{ _('WhatsApp')|e }}"
          data-preset-instagram="{{ _('Instagram')|e }}"
          data-preset-tiktok="{{ _('TikTok')|e }}"
-         data-photo-best="{{ _('Copies this still unchanged.')|e }}"
-         data-photo-best-jpeg="{{ _('JPEG at the original pixel size.')|e }}"
-         data-photo-whatsapp="{{ _('JPEG, longest side 1600, fitted without stretching.')|e }}"
+         data-profile-original="{{ _('Original quality')|e }}"
+         data-profile-print="{{ _('High quality / Print')|e }}"
+         data-profile-social="{{ _('Social media')|e }}"
+         data-profile-custom="{{ _('Custom')|e }}"
+         data-photo-best="{{ _('Exact copy of the library file when there are no adjustments and no location data in the file.')|e }}"
+         data-photo-best-jpeg="{{ _('Full-resolution JPEG (8-bit). The library file stays unchanged.')|e }}"
+         data-photo-best-gps="{{ _('Full-resolution re-encode without location data. The library file stays unchanged.')|e }}"
+         data-photo-whatsapp="{{ _('JPEG, longest side 1600, fitted without stretching or cropping.')|e }}"
          data-photo-instagram="{{ _('JPEG 1080×1350, cropped from the center.')|e }}"
          data-photo-tiktok="{{ _('JPEG 1080×1920, cropped from the center.')|e }}"
+         data-photo-custom="{{ _('Resize inside the original pixel size. Never enlarges the picture.')|e }}"
+         data-photo-print-hint="{{ _('Print suitability depends on these pixels and the physical print size — not on a DPI label.')|e }}"
+         data-ppi-label="{{ _('About {ppi} PPI at this print size')|e }}"
+         data-ppi-aspect="{{ _('Paper and photo aspect ratios differ; the print shop may crop or add borders.')|e }}"
+         data-ppi-guidance="{{ _('Higher PPI helps for close viewing. Large wall prints are often viewed from farther away.')|e }}"
+         data-dims-label="{{ _('Output size')|e }}"
+         data-print-choose="{{ _('Choose a print size')|e }}"
          {% if item.kind == 'photo' %}
          data-image-adjust-model='{{ image_adjust_model|tojson }}'
          data-image-adjust='{{ photo_adjust|tojson }}'
          data-photo-look="{{ photo_look|e }}"
-         data-grade-reencode="{{ _('Re-encodes this still with the adjustments.')|e }}"
-         data-grade-png="{{ _('Saves a PNG of this still. The library file stays unchanged.')|e }}"
+         data-grade-reencode="{{ _('Re-encodes this still with the adjustments (8-bit). The library file stays unchanged.')|e }}"
+         data-grade-png="{{ _('Saves a PNG of this still (8-bit). The library file stays unchanged.')|e }}"
          {% endif %}
          data-video-best="{{ _('MP4 {width}×{height}. The picture is not enlarged past the source.')|e }}"
          data-video-fit="{{ _('MP4 {width}×{height}. The picture is fitted inside the frame. It is not cropped, and nothing is posted.')|e }}"
@@ -582,8 +767,25 @@
          {% endif %}>
       <h2>{{ _('Export file') }}</h2>
       {% if item_exportable %}
-        <p class="hint">{{ _('Saves a local file for this photo or video. Best quality, WhatsApp, Instagram, and TikTok are files on this computer. Nothing is uploaded or posted.') }}</p>
         {% if item.kind == 'photo' %}
+        <p class="hint">{{ _('Saves a local photo file. The library original stays unchanged. Nothing is uploaded or posted.') }}</p>
+        <label class="studio-inspector-field" for="detail-export-profile">
+          <span>{{ _('Export profile') }}</span>
+          <select id="detail-export-profile" aria-label="{{ _('Export profile') }}">
+            <option value="original">{{ _('Original quality') }}</option>
+            <option value="print">{{ _('High quality / Print') }}</option>
+            <option value="social">{{ _('Social media') }}</option>
+            <option value="custom">{{ _('Custom') }}</option>
+          </select>
+        </label>
+        <label class="studio-inspector-field" id="detail-export-social-wrap" for="detail-export-social" hidden>
+          <span>{{ _('Social size') }}</span>
+          <select id="detail-export-social" aria-label="{{ _('Social size') }}">
+            <option value="whatsapp">{{ _('WhatsApp') }}</option>
+            <option value="instagram">{{ _('Instagram') }}</option>
+            <option value="tiktok">{{ _('TikTok') }}</option>
+          </select>
+        </label>
         <label class="studio-inspector-field" id="detail-export-format-wrap" for="detail-export-format" hidden>
           <span>{{ _('Still format') }}</span>
           <select id="detail-export-format" aria-label="{{ _('Still format') }}">
@@ -591,16 +793,54 @@
             <option value="png">PNG</option>
           </select>
         </label>
-        {% endif %}
+        <div class="studio-export-pair" id="detail-export-custom-wrap" hidden>
+          <label class="studio-inspector-field" for="detail-export-width">
+            <span>{{ _('Width (px)') }}</span>
+            <input id="detail-export-width" type="number" min="1" step="1" inputmode="numeric"
+                   aria-label="{{ _('Width (px)') }}">
+          </label>
+          <label class="studio-inspector-field" for="detail-export-height">
+            <span>{{ _('Height (px)') }}</span>
+            <input id="detail-export-height" type="number" min="1" step="1" inputmode="numeric"
+                   aria-label="{{ _('Height (px)') }}">
+          </label>
+        </div>
+        <label class="studio-inspector-field" id="detail-export-lock-wrap" hidden>
+          <span class="detail-export-check">
+            <input id="detail-export-lock-aspect" type="checkbox" checked>
+            {{ _('Keep aspect ratio') }}
+          </span>
+        </label>
+        <label class="studio-inspector-field" id="detail-export-quality-wrap" for="detail-export-jpeg-quality" hidden>
+          <span>{{ _('JPEG quality') }}</span>
+          <input id="detail-export-jpeg-quality" type="number" min="60" max="100" step="1" value="95"
+                 inputmode="numeric" aria-label="{{ _('JPEG quality') }}">
+        </label>
+        <p class="meta-line detail-export-dims" id="detail-export-dims" aria-live="polite"></p>
+        <div id="detail-export-print-wrap" hidden>
+          <label class="studio-inspector-field" for="detail-export-print-size">
+            <span>{{ _('Print size (optional)') }}</span>
+            <select id="detail-export-print-size" aria-label="{{ _('Print size (optional)') }}">
+              <option value="">{{ _('Choose a print size') }}</option>
+            </select>
+          </label>
+          <p class="meta-line" id="detail-export-ppi" hidden></p>
+          <p class="hint" id="detail-export-ppi-aspect" hidden></p>
+          <p class="hint" id="detail-export-ppi-guidance" hidden></p>
+        </div>
+        {% else %}
+        <p class="hint">{{ _('Saves a local video file. Best quality, WhatsApp, Instagram, and TikTok are files on this computer. Nothing is uploaded or posted.') }}</p>
         <label class="studio-inspector-field" for="detail-export-preset">
           <span>{{ _('Output') }}</span>
           <select id="detail-export-preset" aria-label="{{ _('Output') }}"></select>
         </label>
+        {% endif %}
         <label class="studio-inspector-field" for="detail-export-filename">
           <span>{{ _('Filename') }}</span>
           <input id="detail-export-filename" type="text" autocomplete="off" spellcheck="false"
                  aria-label="{{ _('Filename') }}">
         </label>
+        <p class="meta-line" id="detail-export-destination" hidden></p>
         <p class="meta-line" id="detail-export-status" hidden></p>
         <div class="studio-export-progress" id="detail-export-progress" hidden>
           <div class="busy-progress is-determinate studio-export-progress-track" role="progressbar"
@@ -662,6 +902,111 @@
                      values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0"/>
     </filter>
   </svg>
+  <dialog class="studio-export-dialog photo-combine-dialog" id="detail-photo-combine-dialog"
+          aria-labelledby="detail-photo-combine-title"
+          data-seed-media-id="{{ item.id }}"
+          data-seed-filename="{{ item.filename|e }}"
+          data-msg-need-more="{{ _('Add at least one more image.')|e }}"
+          data-msg-running="{{ _('Combining images…')|e }}"
+          data-msg-failed="{{ _('Could not combine these images.')|e }}"
+          data-msg-cancelled="{{ _('Combine cancelled.')|e }}"
+          data-msg-done="{{ _('Combined image saved.')|e }}"
+          data-msg-preparing="{{ _('Preparing combine…')|e }}"
+          data-msg-desktop="{{ _('Desktop save dialog is unavailable.')|e }}"
+          data-msg-search-empty="{{ _('No matching photos.')|e }}"
+          data-msg-transparent-jpeg="{{ _('JPEG cannot use a transparent background. White was selected.')|e }}"
+          data-msg-remove="{{ _('Remove')|e }}"
+          data-msg-move-earlier="{{ _('Move earlier')|e }}"
+          data-msg-move-later="{{ _('Move later')|e }}"
+          data-msg-position="{{ _('Position {n}')|e }}"
+          data-msg-picker-unavailable="{{ _('Desktop file picker is unavailable. Start Orga Drone as a desktop app.')|e }}"
+          data-msg-unreadable="{{ _('One selected file could not be read. Choose another photo.')|e }}"
+          data-msg-library-empty="{{ _('No photos in the library yet.')|e }}"
+          data-msg-select-library="{{ _('Select at least one photo.')|e }}"
+          data-default-filename="{{ _('combined')|e }}">
+    <form method="dialog" class="studio-export-form photo-combine-form" id="detail-photo-combine-form">
+      <h2 id="detail-photo-combine-title">{{ _('Combine images') }}</h2>
+      <p class="hint">{{ _('Uses the original files without saved adjustments. Source files stay unchanged.') }}</p>
+      <div class="photo-combine-list-wrap">
+        <ol class="photo-combine-list" id="detail-photo-combine-list" aria-label="{{ _('Images to combine') }}"></ol>
+      </div>
+      <div class="photo-combine-add-row">
+        <span class="photo-combine-add-label">{{ _('Add images') }}</span>
+        <div class="photo-combine-add-actions">
+          <button type="button" class="button" id="detail-photo-combine-from-library">{{ _('From library') }}</button>
+          <button type="button" class="button ghost" id="detail-photo-combine-from-computer">{{ _('From this computer') }}</button>
+        </div>
+      </div>
+      <div class="studio-export-pair">
+        <label class="studio-inspector-field" for="detail-photo-combine-layout">
+          <span>{{ _('Layout') }}</span>
+          <select id="detail-photo-combine-layout" aria-label="{{ _('Layout') }}">
+            <option value="horizontal" selected>{{ _('Horizontal') }}</option>
+            <option value="vertical">{{ _('Vertical') }}</option>
+          </select>
+        </label>
+        <label class="studio-inspector-field" for="detail-photo-combine-spacing">
+          <span>{{ _('Spacing (px)') }}</span>
+          <input type="number" id="detail-photo-combine-spacing" min="0" step="1" value="0"
+                 aria-label="{{ _('Spacing (px)') }}">
+        </label>
+      </div>
+      <div class="studio-export-pair">
+        <label class="studio-inspector-field" for="detail-photo-combine-background">
+          <span>{{ _('Background') }}</span>
+          <select id="detail-photo-combine-background" aria-label="{{ _('Background') }}">
+            <option value="white" selected>{{ _('White') }}</option>
+            <option value="black">{{ _('Black') }}</option>
+            <option value="transparent">{{ _('Transparent') }}</option>
+          </select>
+        </label>
+        <label class="studio-inspector-field" for="detail-photo-combine-format">
+          <span>{{ _('Format') }}</span>
+          <select id="detail-photo-combine-format" aria-label="{{ _('Format') }}">
+            <option value="png" selected>PNG</option>
+            <option value="jpeg">JPEG</option>
+          </select>
+        </label>
+      </div>
+      <p class="meta-line" id="detail-photo-combine-dims" aria-live="polite"></p>
+      <p class="hint err" id="detail-photo-combine-error" hidden role="alert"></p>
+      <div class="photo-combine-preview-wrap" id="detail-photo-combine-preview-wrap">
+        <img id="detail-photo-combine-preview" class="photo-combine-preview" alt="" hidden>
+        <p class="hint" id="detail-photo-combine-preview-hint">{{ _('Preview appears when at least two images are ready.') }}</p>
+      </div>
+      <div class="studio-export-progress" id="detail-photo-combine-progress" hidden>
+        <div class="studio-export-progress-bar" id="detail-photo-combine-progress-bar"></div>
+        <p class="meta-line" id="detail-photo-combine-progress-label"></p>
+      </div>
+      <div class="studio-export-actions">
+        <button type="button" class="button ghost" id="detail-photo-combine-cancel"
+                value="cancel">{{ _('Cancel') }}</button>
+        <button type="button" class="button" id="detail-photo-combine-export"
+                disabled>{{ _('Export combined image') }}</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="studio-export-dialog photo-combine-library-dialog" id="detail-photo-combine-library-dialog"
+          aria-labelledby="detail-photo-combine-library-title">
+    <form method="dialog" class="studio-export-form photo-combine-library-form" id="detail-photo-combine-library-form">
+      <h2 id="detail-photo-combine-library-title">{{ _('From library') }}</h2>
+      <p class="hint">{{ _('Select one or more library photos to add.') }}</p>
+      <label class="studio-inspector-field" for="detail-photo-combine-library-filter">
+        <span>{{ _('Filter photos') }}</span>
+        <input type="search" id="detail-photo-combine-library-filter" autocomplete="off"
+               placeholder="{{ _('Filter by filename') }}"
+               aria-label="{{ _('Filter photos') }}">
+      </label>
+      <div class="photo-combine-picker-grid" id="detail-photo-combine-library-grid"
+           role="listbox" aria-multiselectable="true" aria-label="{{ _('Library photos') }}"></div>
+      <p class="hint" id="detail-photo-combine-library-empty" hidden></p>
+      <div class="studio-export-actions">
+        <button type="button" class="button ghost" id="detail-photo-combine-library-cancel">{{ _('Cancel') }}</button>
+        <button type="button" class="button" id="detail-photo-combine-library-add"
+                disabled>{{ _('Add selected') }}</button>
+      </div>
+    </form>
+  </dialog>
   {% endif %}
 </section>
 {% endblock %}
@@ -669,6 +1014,12 @@
   <script src="/static/js/detail-actions.js"></script>
   {% if item_exportable %}
   <script src="/static/js/detail-export.js"></script>
+  {% endif %}
+  {% if item.kind == 'photo' and item_exportable %}
+  <script type="module" src="/static/js/detail-color.js"></script>
+  {% endif %}
+  {% if item.kind == 'photo' and item_exportable %}
+  <script src="/static/js/photo-combine.js"></script>
   {% endif %}
   <script src="/static/js/thumbs.js"></script>
   <script src="/static/js/player.js"></script>

@@ -141,6 +141,7 @@ export function createDetailControls({
     writeDetail(clip, neutralDetail());
     fill(clip);
     setSaved(false);
+    refresh(clip);
     queueSave(clip);
   }
 
@@ -167,6 +168,7 @@ export function createDetailControls({
     destroy,
     fill,
     queueSave,
+    whenIdle: saver.whenIdle,
     read: readDetail,
     write: writeDetail,
     neutral: neutralDetail,

@@ -100,8 +100,16 @@
          data-music-picker-unavailable="{{ _('Choosing music needs the desktop app.')|e }}"
          data-music-missing="{{ _('The selected music file is no longer available.')|e }}"
          data-music-unsupported="{{ _('The selected music file cannot be decoded.')|e }}"
+         data-sfx-payload='{{ sfx_payload|tojson }}'
+         data-sfx-failed="{{ _('Could not save sound-effect settings.')|e }}"
+         data-sfx-limit="{{ _('This story already has 16 sound effects.')|e }}"
+         data-sfx-empty="{{ _('No sound effects yet')|e }}"
+         data-sfx-picker-unavailable="{{ _('Choosing a sound effect needs the desktop app.')|e }}"
          data-no-clip="{{ _('Select a clip in the Story track.')|e }}"
          data-label-play="{{ _('Play')|e }}"
+         data-compare-loading="{{ _('Preparing comparison…')|e }}"
+         data-compare-before="{{ _('Before — technical conversion retained')|e }}"
+         data-compare-failed="{{ _('Comparison unavailable. Release and try again.')|e }}"
          data-label-pause="{{ _('Pause')|e }}"
          data-transition-cut="{{ _('Cut')|e }}"
          data-transition-fade-black="{{ _('Fade through black')|e }}"
@@ -109,6 +117,11 @@
          data-transition-chip-cut="{{ _('Cut')|e }}"
          data-transition-chip-fade-black="{{ _('Fade')|e }}"
          data-transition-chip-crossfade="{{ _('Crossfade')|e }}"
+         data-transition-chip-blur-dissolve="{{ _('Blur dissolve')|e }}"
+         data-transition-chip-soft-wipe-left="{{ _('Soft wipe left')|e }}"
+         data-transition-chip-soft-wipe-right="{{ _('Soft wipe right')|e }}"
+         data-transition-chip-soft-wipe-up="{{ _('Soft wipe up')|e }}"
+         data-transition-chip-soft-wipe-down="{{ _('Soft wipe down')|e }}"
          data-transition-fallback="{{ _('This transition was skipped because a neighboring clip is too short.')|e }}"
          data-transition-clamped="{{ _('Duration was shortened to fit the neighboring clips.')|e }}"
          data-transition-failed="{{ _('Could not save the transition.')|e }}"
@@ -139,6 +152,22 @@
          data-kind-photo="{{ _('Photo')|e }}"
          data-kind-video="{{ _('Video')|e }}"
          data-kind-title-card="{{ _('Title card')|e }}"
+         data-kind-collage="{{ _('Collage')|e }}"
+         data-collage-failed="{{ _('Could not save collage.')|e }}"
+         data-collage-empty-cell="{{ _('Empty cell')|e }}"
+         data-collage-missing-media="{{ _('Missing media')|e }}"
+         data-collage-picker-unavailable="{{ _('Native file picker needs the desktop app.')|e }}"
+         data-collage-select-library="{{ _('Select at least one photo or video.')|e }}"
+         data-collage-select-cell-first="{{ _('Select a cell in the collage first.')|e }}"
+         data-collage-library-empty="{{ _('No photos or videos in the library yet.')|e }}"
+         data-collage-library-no-match="{{ _('No matching photos or videos.')|e }}"
+         data-collage-split-h="{{ _('Split horizontally')|e }}"
+         data-collage-split-v="{{ _('Split vertically')|e }}"
+         data-collage-remove-cell="{{ _('Remove cell')|e }}"
+         data-collage-export-failed="{{ _('Could not export collage.')|e }}"
+         data-collage-export-cancelled="{{ _('Collage export cancelled.')|e }}"
+         data-collage-desktop-required="{{ _('Native file picker needs the desktop app.')|e }}"
+         data-collage-export-default="{{ _('collage')|e }}"
          data-kind-unknown="{{ _('Memory')|e }}"
          data-inspector-story="{{ _('Story')|e }}"
          data-inspector-music="{{ _('Music')|e }}"
@@ -191,16 +220,21 @@
          data-lut-chip-still="{{ _('Still frame with color file')|e }}"
          data-lut-chip-proxy-preparing="{{ _('LUT video is being prepared...')|e }}"
          data-lut-chip-playing="{{ _('Playing without color file')|e }}"
+         data-lut-chip-loop-playing="{{ _('Playing looped; color file preview appears on pause')|e }}"
          data-lut-chip-missing="{{ _('Color file missing')|e }}"
           data-lut-chip-failed="{{ _('Color preview unavailable; try pausing or seeking again')|e }}"
           data-lut-chip-composite="{{ _('Color still; transition colors approximate')|e }}"
+          data-fullscreen-label="{{ _('Fullscreen')|e }}"
+          data-fullscreen-lut-blocked="{{ _('Fullscreen is too heavy with live color preview')|e }}"
          data-image-adjust-model='{{ image_adjust_model|tojson }}'
          data-hsl-model='{{ hsl_model|tojson }}'
          data-hsl-failed="{{ _('Could not save HSL color settings.')|e }}"
          data-hsl-chip-playing="{{ _('Playing without HSL preview; pause or seek to see it')|e }}"
+         data-hsl-chip-loop-playing="{{ _('Playing looped; HSL preview appears on pause')|e }}"
          data-color-wheels-model='{{ color_wheels_model|tojson }}'
          data-color-wheels-failed="{{ _('Could not save color grading.')|e }}"
          data-color-wheels-chip-playing="{{ _('Playing without color grading preview; pause or seek to see it')|e }}"
+         data-color-wheels-chip-loop-playing="{{ _('Playing looped; color grading preview appears on pause')|e }}"
          data-wheel-neutral="{{ _('Neutral')|e }}"
          data-color-look-model='{{ color_look_model|tojson }}'
          data-color-animation-model='{{ color_animation_model|tojson }}'
@@ -267,11 +301,45 @@
       <a class="button ghost studio-icon-button" id="studio-projects-back" href="/studio/projects">{{ _('Back to projects') }}</a>
     </div>
     <div class="studio-topbar-actions">
-      <button type="button" class="button studio-icon-button" id="studio-export-open"
-              title="{{ _('Export') }}" aria-label="{{ _('Export') }}"
+      <div class="studio-context-toggle" role="group" aria-label="{{ _('Editing focus') }}">
+        <button type="button" class="button ghost studio-context-btn" id="studio-context-photo"
+                aria-pressed="false" title="{{ _('Photo editing focus') }}">{{ _('Photo') }}</button>
+        <button type="button" class="button ghost studio-context-btn" id="studio-context-story"
+                aria-pressed="true" title="{{ _('Story timeline focus') }}">{{ _('Story') }}</button>
+      </div>
+      <div class="studio-photo-still-export" id="studio-photo-still-export" hidden
+           data-photo-still-default="{{ _('photo')|e }}"
+           data-photo-still-failed="{{ _('Could not export this photo.')|e }}"
+           data-photo-still-cancelled="{{ _('Photo export cancelled.')|e }}"
+           data-photo-still-unavailable="{{ _('Export needs the desktop app for the save dialog.')|e }}">
+        <button type="button" class="button ghost studio-icon-button studio-topbar-photo-export"
+                id="studio-photo-still-export-open"
+                aria-expanded="false"
+                aria-controls="studio-photo-still-export-popover"
+                title="{{ _('Export photo (JPG/PNG)') }}"
+                aria-label="{{ _('Export photo (JPG/PNG)') }}">
+          {{ lucide('image') }}
+          <span class="studio-btn-label">{{ _('Export photo (JPG/PNG)') }}</span>
+        </button>
+        <div class="studio-photo-still-export-popover" id="studio-photo-still-export-popover"
+             role="dialog" aria-label="{{ _('Photo still export') }}" hidden>
+          <p class="hint">{{ _('Exports this photo at original size with its color grade, selections, and privacy masks. The library file stays unchanged. Story export still makes an MP4 of the whole memory.') }}</p>
+          <label class="studio-inspector-field">
+            <span>{{ _('Format') }}</span>
+            <select id="inspector-photo-still-format" aria-label="{{ _('Photo still export format') }}">
+              <option value="jpeg">JPEG</option>
+              <option value="png">PNG</option>
+            </select>
+          </label>
+          <button type="button" class="button" id="inspector-photo-still-export-btn">{{ _('Export photo (JPG/PNG)') }}</button>
+          <p class="hint" id="inspector-photo-still-export-status" hidden></p>
+        </div>
+      </div>
+      <button type="button" class="button studio-icon-button studio-topbar-export" id="studio-export-open"
+              title="{{ _('Export Story MP4') }}" aria-label="{{ _('Export Story MP4') }}"
               {% if not items %}disabled{% endif %}>
         {{ lucide('download') }}
-        <span class="studio-btn-label">{{ _('Export') }}</span>
+        <span class="studio-btn-label">{{ _('Export MP4') }}</span>
       </button>
     </div>
     {% else %}
@@ -283,6 +351,40 @@
       <span class="app-version studio-app-version">v{{ version }}</span>
     </button>
   </header>
+  {% if studio_mode == 'editor' and project %}
+  <p class="studio-context-mode-banner" id="studio-context-mode-banner" hidden>
+    {{ _('Photo focus: timeline hidden — use Image tools. Export photo (JPG/PNG) is in the top bar for single-photo projects.') }}
+  </p>
+  <p class="studio-context-continuity-hint" id="studio-context-continuity-hint" hidden>
+    {{ _('Switch to Story for the timeline and MP4 export. Photo grades stay on this clip.') }}
+  </p>
+  {% endif %}
+
+  {% if studio_mode == 'editor' and project %}
+  <section id="studio-control" class="studio-control"
+    data-messages='{{ {
+      "off": _("External control is off."),
+      "ready": _("Ready for external changes."),
+      "playing": _("Pause playback to allow external changes."),
+      "busy": _("Wait until your changes are saved."),
+      "save_failed": _("A change could not be saved. Reopen Studio before using external control."),
+      "unsupported": _("Select an available video without animated color settings."),
+      "conflict": _("Another editor is active. Close it and try again."),
+      "disconnected": _("Connection lost. Reopen Studio and enable external control again."),
+      "enable_failed": _("Could not enable external control. Check the pairing key."),
+      "applied": _("Inspector updated. Preview refresh requested.")
+    } | tojson }}'>
+    <details>
+      <summary>{{ _('External control') }}</summary>
+      <p class="hint">{{ _('Allow a local client to adjust the selected paused video.') }}</p>
+      <label for="studio-control-key">{{ _('Pairing key') }}</label>
+      <input id="studio-control-key" type="password" autocomplete="off" spellcheck="false" maxlength="64">
+      <button type="button" class="button" data-control-enable>{{ _('Enable external control') }}</button>
+      <button type="button" class="button ghost" data-control-disable>{{ _('Disable external control') }}</button>
+    </details>
+    <p class="hint" data-control-status role="status" aria-live="polite">{{ _('External control is off.') }}</p>
+  </section>
+  {% endif %}
 
   {% if flash_msg == 'studio_removed' %}
     <div class="flash ok studio-flash-inline" role="status">{{ _('Removed from Studio.') }}</div>
@@ -364,7 +466,7 @@
         <ul class="studio-browser-list" id="studio-browser-story">
           {% for row in item_display %}
           {% set item = row.item %}
-          <li class="studio-browser-item {% if item.kind != 'title_card' and not item.available %}is-unavailable{% endif %}"
+          <li class="studio-browser-item {% if item.kind not in ['title_card', 'collage'] and not item.available %}is-unavailable{% endif %}"
               data-studio-id="{{ item.id }}"
               draggable="{{ 'true' if item.available else 'false' }}">
             {% if item.kind == 'title_card' %}
@@ -376,6 +478,17 @@
               <span class="studio-browser-meta">
                 <strong>{{ row.display_title }}</strong>
                 <span>{{ _('Title card') }}</span>
+              </span>
+            </button>
+            {% elif item.kind == 'collage' %}
+            <button type="button" class="studio-browser-pick"
+                    data-select-clip="{{ item.id }}">
+              <span class="studio-browser-thumb">
+                <span class="studio-collage-swatch" aria-hidden="true"></span>
+              </span>
+              <span class="studio-browser-meta">
+                <strong>{{ row.display_title or _('Collage') }}</strong>
+                <span>{{ _('Collage') }}</span>
               </span>
             </button>
             {% elif item.available and item.media_id %}
@@ -446,6 +559,10 @@
         {{ lucide('plus') }}
         <span class="studio-btn-label">{{ _('Add title card') }}</span>
       </button>
+      <button type="button" class="button ghost studio-add-collage studio-icon-button" id="studio-add-collage">
+        {{ lucide('layout-grid') }}
+        <span class="studio-btn-label">{{ _('Collage') }}</span>
+      </button>
     </aside>
 
     <div class="studio-stage">
@@ -453,6 +570,7 @@
         {% if items or studio_originals %}
         <div class="studio-preview-frame" id="studio-preview-frame">
           <p id="studio-view-mode" class="studio-view-mode" hidden></p>
+          <p id="studio-color-compare-status" class="studio-preview-lut-chip studio-color-compare-status" hidden role="status" aria-live="polite"></p>
           <svg class="studio-preview-filters" aria-hidden="true" focusable="false" width="0" height="0">
             <filter id="studio-preview-grade" color-interpolation-filters="sRGB">
               <feColorMatrix id="studio-preview-grade-matrix" type="matrix"
@@ -478,6 +596,7 @@
           <div id="studio-preview-mask-handles" class="studio-preview-mask-handles" hidden></div>
           <audio id="studio-music-audio" preload="metadata" hidden></audio>
           <audio id="studio-music-audio-next" preload="metadata" hidden></audio>
+          <div id="studio-sfx-audio-pool" hidden aria-hidden="true"></div>
           <div id="studio-preview-titlecard" class="studio-preview-titlecard" hidden data-bg="dark">
             <p class="studio-preview-titlecard-title" id="studio-preview-titlecard-title"></p>
             <p class="studio-preview-titlecard-subtitle" id="studio-preview-titlecard-subtitle"></p>
@@ -485,6 +604,11 @@
           <div id="studio-preview-titlecard-b" class="studio-preview-titlecard studio-preview-layer-b" hidden data-bg="dark">
             <p class="studio-preview-titlecard-title" id="studio-preview-titlecard-b-title"></p>
             <p class="studio-preview-titlecard-subtitle" id="studio-preview-titlecard-b-subtitle"></p>
+          </div>
+          <div id="studio-preview-collage" class="studio-preview-collage" hidden aria-label="{{ _('Collage') }}">
+            <div class="studio-preview-collage-stage" id="studio-preview-collage-stage">
+              <img id="studio-preview-collage-composed" class="studio-collage-composed" alt="" hidden>
+            </div>
           </div>
           <div id="studio-preview-hud-b" class="studio-preview-hud is-layer-b" hidden></div>
           <div id="studio-preview-hud" class="studio-preview-hud" hidden></div>
@@ -506,12 +630,24 @@
           </div>
         </div>
         {% else %}
-        <div class="studio-preview-empty panel empty">
-          <h2>{{ _('Your story is empty') }}</h2>
-          <p>{{ _('Add photos or videos from Browse, then arrange them in the Story track.') }}</p>
-          <p>{{ _('Or add a Title Card to start with a heading.') }}</p>
-          <a class="button" href="{{ browse_return_url or '/browse' }}">{{ _('Go to Browse') }}</a>
-          <button type="button" class="button ghost" id="studio-add-title-card-empty">{{ _('Add title card') }}</button>
+        <div class="studio-preview-empty panel empty" id="studio-empty-root" data-empty-start="1">
+          <div id="studio-empty-start" class="studio-empty-start">
+            <h2>{{ _('How do you want to start?') }}</h2>
+            <p>{{ _('Edit normally, create a collage, or skip. You can add a collage anytime from the toolbar.') }}</p>
+            <div class="studio-empty-start-actions">
+              <button type="button" class="button" id="studio-empty-edit-normal">{{ _('Edit normally') }}</button>
+              <button type="button" class="button" id="studio-empty-create-collage">{{ _('Create collage') }}</button>
+              <button type="button" class="button ghost" id="studio-empty-skip">{{ _('Skip') }}</button>
+            </div>
+          </div>
+          <div id="studio-empty-hints" class="studio-empty-hints" hidden>
+            <h2>{{ _('Your story is empty') }}</h2>
+            <p>{{ _('Add photos or videos from Browse, then arrange them in the Story track.') }}</p>
+            <p>{{ _('Or add a Title Card to start with a heading.') }}</p>
+            <a class="button" href="{{ browse_return_url or '/browse' }}">{{ _('Go to Browse') }}</a>
+            <button type="button" class="button ghost" id="studio-add-title-card-empty">{{ _('Add title card') }}</button>
+            <button type="button" class="button ghost" id="studio-add-collage-empty">{{ _('Collage') }}</button>
+          </div>
         </div>
         {% endif %}
       </div>
@@ -559,6 +695,9 @@
                 {% if not items %}disabled{% endif %}>{{ lucide('fullscreen') }}</button>
       </div>
       <div id="studio-clip-menu" class="studio-clip-menu" role="menu" hidden>
+        <button type="button" role="menuitem" id="studio-clip-menu-edit" hidden>{{ _('Edit') }}</button>
+        <button type="button" role="menuitem" id="studio-clip-menu-remove-ramp" hidden>{{ _('Remove ramp') }}</button>
+        <button type="button" role="menuitem" id="studio-clip-menu-remove-effect" hidden>{{ _('Remove') }}</button>
         <button type="button" role="menuitem" id="studio-clip-menu-remove">{{ _('Remove from story') }}</button>
         <button type="button" role="menuitem" id="studio-clip-menu-reuse" hidden>{{ _('Use another scene from the original') }}</button>
         <button type="button" role="menuitem" id="studio-clip-menu-merge" hidden>{{ _('Merge with previous') }}</button>
@@ -598,6 +737,11 @@
             {{ lucide('plus') }}
             <span class="studio-btn-label">{{ _('Add soundtrack') }}</span>
           </button>
+          <button type="button" class="studio-transport-btn studio-icon-button" id="studio-sfx-add"
+                  title="{{ _('Add sound effect') }}" aria-label="{{ _('Add sound effect') }}">
+            {{ lucide('plus') }}
+            <span class="studio-btn-label">{{ _('Add sound effect') }}</span>
+          </button>
           {% if items %}
           <form method="post" action="/studio/clear" class="studio-clear-form"
                 onsubmit="return confirm('{{ _('Remove all clips from this Story? This does not delete the project or your files.')|e }}');">
@@ -617,6 +761,7 @@
               <div class="studio-track-label studio-track-label-audio" id="studio-audio-label">{{ _('Audio') }}</div>
               <div class="studio-track-label studio-track-label-effect" id="studio-effect-label">{{ _('Effect') }}</div>
               <div class="studio-track-label">{{ _('Soundtrack') }}</div>
+              <div class="studio-track-label studio-track-label-sfx">{{ _('SFX') }}</div>
             </div>
           </div>
           <div class="studio-timeline-scroll" id="studio-timeline-scroll">
@@ -651,11 +796,11 @@
                   data-clamped="{{ '1' if applied and applied.clamped else '0' }}"
                   tabindex="0"
                   role="button"
-                  aria-label="{% if ttype == 'fade_black' %}{{ _('Fade') }}{% elif ttype == 'crossfade' %}{{ _('Crossfade') }}{% else %}{{ _('Cut') }}{% endif %}">
-                <span class="studio-transition-chip" data-transition-label>{% if ttype == 'fade_black' %}{{ _('Fade') }}{% elif ttype == 'crossfade' %}{{ _('Crossfade') }}{% else %}{{ _('Cut') }}{% endif %}</span>
+                  aria-label="{% if ttype == 'fade_black' %}{{ _('Fade') }}{% elif ttype == 'crossfade' %}{{ _('Crossfade') }}{% elif ttype == 'blur_dissolve' %}{{ _('Blur dissolve') }}{% elif ttype == 'soft_wipe_left' %}{{ _('Soft wipe left') }}{% elif ttype == 'soft_wipe_right' %}{{ _('Soft wipe right') }}{% elif ttype == 'soft_wipe_up' %}{{ _('Soft wipe up') }}{% elif ttype == 'soft_wipe_down' %}{{ _('Soft wipe down') }}{% else %}{{ _('Cut') }}{% endif %}">
+                <span class="studio-transition-chip" data-transition-label>{% if ttype == 'fade_black' %}{{ _('Fade') }}{% elif ttype == 'crossfade' %}{{ _('Crossfade') }}{% elif ttype == 'blur_dissolve' %}{{ _('Blur dissolve') }}{% elif ttype == 'soft_wipe_left' %}{{ _('Soft wipe left') }}{% elif ttype == 'soft_wipe_right' %}{{ _('Soft wipe right') }}{% elif ttype == 'soft_wipe_up' %}{{ _('Soft wipe up') }}{% elif ttype == 'soft_wipe_down' %}{{ _('Soft wipe down') }}{% else %}{{ _('Cut') }}{% endif %}</span>
               </li>
               {% endif %}
-              <li class="studio-clip studio-card {% if not item.available %}is-unavailable{% endif %} {% if item.kind == 'title_card' %}is-title-card{% elif item.kind == 'photo' %}is-photo{% elif item.kind == 'video' %}is-video{% endif %}"
+              <li class="studio-clip studio-card {% if not item.available %}is-unavailable{% endif %} {% if item.kind == 'title_card' %}is-title-card{% elif item.kind == 'collage' %}is-collage{% elif item.kind == 'photo' %}is-photo{% elif item.kind == 'video' %}is-video{% endif %}"
                   data-studio-id="{{ item.id }}"
                   data-kind="{{ item.kind or 'unknown' }}"
                   data-available="{{ '1' if item.available else '0' }}"
@@ -664,6 +809,8 @@
                   data-recorded-at="{{ (item.recorded_at or '')|e }}"
                   data-photo-duration="{{ item.photo_duration_s if item.photo_duration_s is not none else '' }}"
                   data-media-duration="{{ item.duration_s if item.duration_s is not none else '' }}"
+                  data-collage-duration="{{ item.collage_duration_s if item.collage_duration_s is not none else '' }}"
+                  data-collage-spec='{{ (row.collage_spec or none)|tojson|replace("'", "\\u0027") }}'
                   data-source-in="{{ item.source_start if item.source_start is not none else '' }}"
                   data-source-out="{{ item.source_end if item.source_end is not none else '' }}"
                   data-playback-speed="{{ item.playback_speed }}"
@@ -691,7 +838,7 @@
                   data-display-title="{{ (row.display_title or '')|e }}"
                   data-display-subtitle="{{ (row.display_subtitle or '')|e }}"
                   data-background="{{ (item.background or 'dark')|e }}"
-                  data-thumb="{% if item.kind != 'title_card' and item.available and item.media_id %}/media/{{ item.media_id }}/thumb{% endif %}"
+                  data-thumb="{% if item.kind not in ['title_card', 'collage'] and item.available and item.media_id %}/media/{{ item.media_id }}/thumb{% endif %}"
                   data-stream-url="{{ row.stream_url }}"
                   data-proxy-url="{{ row.proxy_url }}"
                   data-lut-proxy-url="{{ row.lut_proxy_url }}"
@@ -712,6 +859,7 @@
                   data-frame='{{ row.frame|tojson }}'
                   data-zoom-bar='{{ row.zoom_bar|tojson }}'
                   data-slow-bar='{{ row.slow_bar|tojson }}'
+                  data-speed-ramp='{{ row.speed_ramp|tojson }}'
                   data-clip-audio='{{ row.clip_audio|tojson|replace("'", "\\u0027") }}'
                   data-map='{{ row.map|tojson }}'
                   data-gps='{{ row.gps|tojson|replace("'", "\\u0027") }}'
@@ -734,6 +882,8 @@
                   <span class="studio-clip-thumb">
                     {% if item.kind == 'title_card' %}
                     <span class="studio-titlecard-swatch" data-bg="{{ item.background or 'dark' }}" aria-hidden="true"></span>
+                    {% elif item.kind == 'collage' %}
+                    <span class="studio-collage-swatch" aria-hidden="true"></span>
                     {% elif item.available and item.media_id %}
                     <img src="/media/{{ item.media_id }}/thumb" alt="" loading="lazy" decoding="async">
                     {% else %}
@@ -741,8 +891,8 @@
                     {% endif %}
                   </span>
                   <span class="studio-clip-caption">
-                    <strong>{% if item.kind == 'title_card' %}{{ row.display_title }}{% else %}{{ item.filename }}{% endif %}</strong>
-                    <span class="studio-clip-kind">{% if item.kind == 'video' %}{{ _('Video') }}{% elif item.kind == 'photo' %}{{ _('Photo') }}{% elif item.kind == 'title_card' %}{{ _('Title card') }}{% else %}{{ _('Memory') }}{% endif %}</span>
+                    <strong>{% if item.kind == 'title_card' %}{{ row.display_title }}{% elif item.kind == 'collage' %}{{ row.display_title or _('Collage') }}{% else %}{{ item.filename }}{% endif %}</strong>
+                    <span class="studio-clip-kind">{% if item.kind == 'video' %}{{ _('Video') }}{% elif item.kind == 'photo' %}{{ _('Photo') }}{% elif item.kind == 'title_card' %}{{ _('Title card') }}{% elif item.kind == 'collage' %}{{ _('Collage') }}{% else %}{{ _('Memory') }}{% endif %}</span>
                     <span class="studio-clip-duration" data-clip-duration>
                       {% if row.effective_duration_s is not none %}{{ '%.1f'|format(row.effective_duration_s) }}s{% if item.kind == 'video' and item.playback_speed < 0.999 %} · {{ '%g'|format(item.playback_speed) }}×{% endif %}{% else %}—{% endif %}
                     </span>
@@ -764,6 +914,8 @@
                      data-label-blur="{{ _('Lane blur') }}"
                      data-label-pixelate="{{ _('Pixelate') }}"
                      data-label-slow="{{ _('Slow motion') }}"
+                     data-label-ramp="{{ _('Speed ramp') }}"
+                     data-ramp-keys="{{ _('Arrow keys move. Shift+arrows resize the end. Alt+arrows resize the start.') }}"
                      data-label-color="{{ _('Color') }}"></div>
                 <div class="studio-track studio-track-music" id="studio-music-track" data-selected="0">
                   <div class="studio-music-body" id="studio-music-body">
@@ -771,6 +923,12 @@
                       <span class="visually-hidden">{{ _('No music yet') }}</span>
                     </div>
                     <div class="studio-music-clips" id="studio-music-clips"></div>
+                  </div>
+                </div>
+                <div class="studio-track studio-track-sfx" id="studio-sfx-track" data-selected="0"
+                     data-sfx-keys="{{ _('Arrow keys move a sound effect. Shift+arrows resize its end. Alt+arrows resize its start.') }}">
+                  <div class="studio-sfx-body" id="studio-sfx-body">
+                    <div class="studio-sfx-clips" id="studio-sfx-clips" aria-label="{{ _('Sound effects') }}"></div>
                   </div>
                 </div>
               </div>
@@ -876,6 +1034,63 @@
         </div>
         <div id="inspector-speed" data-inspector-tab="clip" hidden>
           <p class="studio-inspector-kind">{{ _('Speed') }}</p>
+          <div id="inspector-timelapse"
+               data-msg-replace-confirm="{{ _('Applying Timelapse replaces the existing speed ramp. Continue?')|e }}"
+               data-msg-replace-notice="{{ _('This clip has a speed ramp. Apply will ask to replace it.')|e }}"
+               data-msg-remove-repeat="{{ _('Turn off section repeat before applying Timelapse.')|e }}"
+               data-msg-remove-loop="{{ _('Turn off Repeat to soundtrack before applying Timelapse.')|e }}"
+               data-msg-invalid="{{ _('Enter a valid target duration or speed between 1× and 20×.')|e }}"
+               data-msg-calc="{{ _('About {frames} frames (~{duration} s) at 30 fps (Story grid may differ by one frame).')|e }}"
+               data-msg-range="{{ _('Allowed target for this clip: {min}–{max} s (up to {maxSpeed}×).')|e }}"
+               data-msg-preview="{{ _('Preview above 16× uses seek sampling (not continuous playbackRate); export uses the full speed.')|e }}"
+               data-msg-stale="{{ _('Source range changed. Re-enter Timelapse values.')|e }}"
+               data-msg-applied="{{ _('Timelapse applied.')|e }}">
+            <p class="studio-inspector-kind">{{ _('Timelapse') }}</p>
+            <label class="studio-inspector-field">
+              <span>{{ _('Target duration (s)') }}</span>
+              <input type="number" data-timelapse-target min="0.034" step="0.01"
+                     inputmode="decimal" aria-label="{{ _('Target duration (s)') }}">
+            </label>
+            <label class="studio-inspector-field">
+              <span>{{ _('Speed multiplier') }}</span>
+              <input type="number" data-timelapse-speed min="1" max="20" step="0.01"
+                     inputmode="decimal" aria-label="{{ _('Speed multiplier') }}">
+            </label>
+            <p class="hint" data-timelapse-calc aria-live="polite"></p>
+            <p class="hint" data-timelapse-hint>
+              {{ _('Uses the trimmed source span. Allowed speeds are 1×–20×. Target duration and speed stay in sync.') }}
+            </p>
+            <p class="hint">{{ _('Applying Timelapse replaces slow motion with a flat speed ramp. Source audio is muted; soundtrack timing stays unchanged.') }}</p>
+            <p class="hint is-error" data-timelapse-status hidden role="status"></p>
+            <button type="button" class="button ghost" data-timelapse-apply>{{ _('Apply Timelapse') }}</button>
+          </div>
+          <div id="inspector-speed-ramp">
+            <p class="studio-inspector-kind">{{ _('Speed ramp') }}</p>
+            <label class="studio-inspector-field"><span>{{ _('Preset') }}</span>
+              <select data-ramp-preset>
+                <option value="slow_fast_slow">{{ _('Slow → Fast → Slow') }}</option>
+                <option value="fast_slow_fast">{{ _('Fast → Slow → Fast') }}</option>
+                <option value="acceleration">{{ _('Smooth Acceleration') }}</option>
+                <option value="deceleration">{{ _('Smooth Deceleration') }}</option>
+              </select>
+            </label>
+            <button type="button" class="button ghost" data-ramp-apply>{{ _('Apply ramp') }}</button>
+            <p class="hint">{{ _('Applying a ramp replaces slow motion. Source audio is muted; music keeps playing.') }}</p>
+            <div data-ramp-controls hidden>
+              <label class="studio-inspector-field"><span>{{ _('Region') }}</span><select data-ramp-region aria-label="{{ _('Region') }}"></select></label>
+              <button type="button" class="button ghost" data-ramp-add-region>{{ _('Add region') }}</button>
+              <button type="button" class="button ghost" data-ramp-remove-region>{{ _('Remove region') }}</button>
+              <label class="studio-inspector-field"><span>{{ _('Region start (s)') }}</span><input data-ramp-region-start type="number" min="0" step="0.05" inputmode="decimal" aria-label="{{ _('Region start (s)') }}"></label>
+              <label class="studio-inspector-field"><span>{{ _('Region end (s)') }}</span><input data-ramp-region-end type="number" min="0" step="0.05" inputmode="decimal" aria-label="{{ _('Region end (s)') }}"></label>
+              <label class="studio-inspector-field"><span>{{ _('Point') }}</span><select data-ramp-point aria-label="{{ _('Point') }}"></select></label>
+              <label class="studio-inspector-field"><span>{{ _('Time in clip (s)') }}</span><input data-ramp-time type="number" step="0.05" inputmode="decimal"></label>
+              <label class="studio-inspector-field"><span>{{ _('Speed') }}</span><input data-ramp-speed type="number" min="0.25" max="20" step="0.05" inputmode="decimal"></label>
+              <button type="button" class="button ghost" data-ramp-add>{{ _('Add point') }}</button>
+              <button type="button" class="button ghost" data-ramp-remove-point>{{ _('Remove point') }}</button>
+              <button type="button" class="button ghost" data-ramp-remove>{{ _('Remove ramp') }}</button>
+              <p class="hint">{{ _('Drag a bar to move that region and its edges to resize it. A clip can have up to three regions. Playback outside every region is 1×. Arrow keys move the selected bar; Shift+arrows resize the end; Alt+arrows resize the start. Removing a region leaves the others unchanged. Removing the ramp returns to 1×.') }}</p>
+            </div>
+          </div>
           <div class="studio-speed-choices" role="group" aria-label="{{ _('Speed') }}">
             <button type="button" class="button ghost" data-speed="1">1×</button>
             <button type="button" class="button ghost" data-speed="0.5">0.5×</button>
@@ -893,16 +1108,369 @@
           </label>
           <p class="hint">{{ _('Slow motion applies to this section and lengthens the story. Times are seconds from the start of this clip. The rest of the clip keeps its speed. Source audio on a slowed section is muted. Preview and export use the same speed. Smoothness depends on the source frame rate.') }}</p>
         </div>
-        <div id="inspector-image-panel" class="studio-image-panel" data-inspector-tab="image" data-image-mode="standard" hidden>
+        <div id="inspector-image-panel" class="studio-image-panel" data-inspector-tab="image"
+             data-image-mode="creative" hidden
+             role="region" aria-label="{{ _('Color workspace') }}"
+             data-grade-neutral="{{ _('No color changes yet')|e }}"
+             data-grade-look="{{ _('Look: {name}')|e }}"
+             data-grade-sliders="{{ _('Manual sliders')|e }}"
+             data-grade-conversion="{{ _('Camera conversion on')|e }}"
+             data-grade-creative-lut="{{ _('Creative LUT on')|e }}"
+             data-grade-hsl="{{ _('HSL active')|e }}"
+             data-grade-wheels="{{ _('Color wheels active')|e }}"
+             data-grade-tonal="{{ _('Fine-tune active')|e }}"
+             data-grade-detail="{{ _('Sharpen or denoise on')|e }}"
+             data-grade-bw="{{ _('Black-and-white ramp on')|e }}">
           <div class="studio-image-mode" role="group" aria-label="{{ _('Color editing mode') }}">
-            <button type="button" class="studio-image-mode-btn is-active" data-image-mode="standard"
-                    aria-pressed="true">{{ _('Standard') }}</button>
-            <button type="button" class="studio-image-mode-btn" data-image-mode="expert"
-                    aria-pressed="false">{{ _('Expert') }}</button>
+            <button type="button" class="studio-image-mode-btn is-active" data-image-mode="creative"
+                    aria-pressed="true"
+                    title="{{ _('Looks and basic sliders. Same saved grade as Pro.') }}">{{ _('Creative') }}</button>
+            <button type="button" class="studio-image-mode-btn" data-image-mode="pro"
+                    aria-pressed="false"
+                    title="{{ _('HSL, wheels, and fine-tune. Same saved grade as Creative.') }}">{{ _('Pro') }}</button>
           </div>
+          <p class="hint studio-color-mode-help" id="studio-color-mode-help">{{ _('Creative and Pro edit the same grade. Switching modes never changes the picture.') }}</p>
+          <p class="studio-color-grade-summary" id="studio-color-grade-summary" role="status" aria-live="polite"></p>
+          <details id="inspector-managed-color" class="studio-image-section" data-managed-color-panel
+                   data-msg-convert-confirm="{{ _('Convert to managed Color Workspace? Appearance can change. This cannot keep exact legacy math.') }}"
+                   data-msg-managed-status="{{ _('managed-sdr · rev {rev} · preview/export bake') }}"
+                   data-msg-wrapped-status="{{ _('legacy wrapper · rev {rev} · Look & color locked') }}"
+                   data-msg-legacy-status="{{ _('legacy color') }}">
+            <summary>{{ _('Managed Color Workspace') }}</summary>
+            <p class="hint">{{ _('Managed SDR uses one serial grade for Creative and Pro. Convert only when you accept that appearance can change.') }}</p>
+            <p class="meta-line" data-managed-color-status role="status" aria-live="polite"></p>
+            <div class="studio-inspector-actions">
+              <button type="button" class="button ghost" data-managed-color-wrap>{{ _('Wrap legacy grade') }}</button>
+              <button type="button" class="button" data-managed-color-convert>{{ _('Convert to managed') }}</button>
+              <button type="button" class="button ghost" data-managed-color-reset>{{ _('Reset primaries') }}</button>
+            </div>
+            <div class="studio-managed-steps" data-managed-step-panel
+                 data-msg-enable="{{ _('On')|e }}"
+                 data-msg-enable-aria="{{ _('Enable step')|e }}"
+                 data-msg-mix-aria="{{ _('Step mix')|e }}"
+                 data-msg-move-up="{{ _('Move up')|e }}"
+                 data-msg-move-down="{{ _('Move down')|e }}"
+                 data-msg-empty="{{ _('No steps yet')|e }}"
+                 data-msg-ready="{{ _('{count} steps · serial')|e }}"
+                 data-msg-saved="{{ _('steps · rev {rev}')|e }}"
+                 data-msg-unavailable="{{ _('Serial steps need a managed grade')|e }}">
+              <p class="hint">{{ _('Steps run once from top to bottom. Turn a step off or change its mix here. Slider values still save with the usual grade save.') }}</p>
+              <p class="meta-line" data-managed-step-status role="status" aria-live="polite"></p>
+              <div class="studio-managed-step-list" data-managed-step-list role="list" aria-label="{{ _('Serial grade steps') }}"></div>
+            </div>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Exposure (stops)') }} <span data-managed-exposure-value>0.00 EV</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-exposure min="-4" max="4" step="0.05" value="0" disabled>
+                <input type="number" data-managed-exposure-number class="studio-slider-number-input"
+                       min="-4" max="4" step="0.05" value="0" inputmode="decimal" disabled
+                       aria-label="{{ _('Exposure value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Temperature') }} <span data-managed-kelvin-value>6500 K</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-kelvin min="2000" max="15000" step="50" value="6500" disabled>
+                <input type="number" data-managed-kelvin-number class="studio-slider-number-input"
+                       min="2000" max="15000" step="50" value="6500" inputmode="numeric" disabled
+                       aria-label="{{ _('Temperature value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Tint') }} <span data-managed-tint-value>0</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-tint min="-100" max="100" step="1" value="0" disabled>
+                <input type="number" data-managed-tint-number class="studio-slider-number-input"
+                       min="-100" max="100" step="1" value="0" inputmode="numeric" disabled
+                       aria-label="{{ _('Tint value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Contrast') }} <span data-managed-contrast-value>1.00</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-contrast min="0" max="4" step="0.01" value="1" disabled>
+                <input type="number" data-managed-contrast-number class="studio-slider-number-input"
+                       min="0" max="4" step="0.01" value="1" inputmode="decimal" disabled
+                       aria-label="{{ _('Contrast value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Pivot') }} <span data-managed-pivot-value>0.180</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-pivot min="0.001" max="1" step="0.001" value="0.18" disabled>
+                <input type="number" data-managed-pivot-number class="studio-slider-number-input"
+                       min="0.001" max="1" step="0.001" value="0.18" inputmode="decimal" disabled
+                       aria-label="{{ _('Pivot value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Saturation') }} <span data-managed-saturation-value>1.00</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-saturation min="0" max="4" step="0.01" value="1" disabled>
+                <input type="number" data-managed-saturation-number class="studio-slider-number-input"
+                       min="0" max="4" step="0.01" value="1" inputmode="decimal" disabled
+                       aria-label="{{ _('Saturation value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Blacks') }} <span data-managed-blacks-value>0</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-blacks min="-100" max="100" step="1" value="0" disabled>
+                <input type="number" data-managed-blacks-number class="studio-slider-number-input"
+                       min="-100" max="100" step="1" value="0" inputmode="numeric" disabled
+                       aria-label="{{ _('Blacks value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Shadows') }} <span data-managed-shadows-value>0</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-shadows min="-100" max="100" step="1" value="0" disabled>
+                <input type="number" data-managed-shadows-number class="studio-slider-number-input"
+                       min="-100" max="100" step="1" value="0" inputmode="numeric" disabled
+                       aria-label="{{ _('Shadows value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Highlights') }} <span data-managed-highlights-value>0</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-highlights min="-100" max="100" step="1" value="0" disabled>
+                <input type="number" data-managed-highlights-number class="studio-slider-number-input"
+                       min="-100" max="100" step="1" value="0" inputmode="numeric" disabled
+                       aria-label="{{ _('Highlights value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Whites') }} <span data-managed-whites-value>0</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-whites min="-100" max="100" step="1" value="0" disabled>
+                <input type="number" data-managed-whites-number class="studio-slider-number-input"
+                       min="-100" max="100" step="1" value="0" inputmode="numeric" disabled
+                       aria-label="{{ _('Whites value') }}">
+              </div>
+            </label>
+            <p class="hint">{{ _('Lift / Gamma / Gain / Offset are managed wheels on the same grade.') }}</p>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Lift') }} <span data-managed-lift-value>0.00</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-lift min="-0.5" max="0.5" step="0.01" value="0" disabled>
+                <input type="number" data-managed-lift-number class="studio-slider-number-input"
+                       min="-0.5" max="0.5" step="0.01" value="0" inputmode="decimal" disabled
+                       aria-label="{{ _('Lift value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Gamma') }} <span data-managed-gamma-value>1.00</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-gamma min="0.2" max="3" step="0.01" value="1" disabled>
+                <input type="number" data-managed-gamma-number class="studio-slider-number-input"
+                       min="0.2" max="3" step="0.01" value="1" inputmode="decimal" disabled
+                       aria-label="{{ _('Gamma value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Gain') }} <span data-managed-gain-value>1.00</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-gain min="0" max="4" step="0.01" value="1" disabled>
+                <input type="number" data-managed-gain-number class="studio-slider-number-input"
+                       min="0" max="4" step="0.01" value="1" inputmode="decimal" disabled
+                       aria-label="{{ _('Gain value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Offset') }} <span data-managed-offset-value>0.00</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-offset min="-0.5" max="0.5" step="0.01" value="0" disabled>
+                <input type="number" data-managed-offset-number class="studio-slider-number-input"
+                       min="-0.5" max="0.5" step="0.01" value="0" inputmode="decimal" disabled
+                       aria-label="{{ _('Offset value') }}">
+              </div>
+            </label>
+            <button type="button" class="button ghost" data-managed-wheels-reset>{{ _('Reset wheels') }}</button>
+            <p class="hint">{{ _('Managed HSL is an encoded-domain step, separate from legacy HSL.') }}</p>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('Hue offset') }} <span data-managed-hue-value>0°</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-hue min="-180" max="180" step="1" value="0" disabled>
+                <input type="number" data-managed-hue-number class="studio-slider-number-input"
+                       min="-180" max="180" step="1" value="0" inputmode="numeric" disabled
+                       aria-label="{{ _('Hue offset value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('HSL saturation') }} <span data-managed-hsl-sat-value>1.00</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-hsl-sat min="0" max="2" step="0.01" value="1" disabled>
+                <input type="number" data-managed-hsl-sat-number class="studio-slider-number-input"
+                       min="0" max="2" step="0.01" value="1" inputmode="decimal" disabled
+                       aria-label="{{ _('HSL saturation value') }}">
+              </div>
+            </label>
+            <label class="studio-inspector-field studio-slider-number-field">
+              <span>{{ _('HSL lightness') }} <span data-managed-hsl-light-value>0.00</span></span>
+              <div class="studio-slider-number-row">
+                <input type="range" data-managed-hsl-light min="-0.5" max="0.5" step="0.01" value="0" disabled>
+                <input type="number" data-managed-hsl-light-number class="studio-slider-number-input"
+                       min="-0.5" max="0.5" step="0.01" value="0" inputmode="decimal" disabled
+                       aria-label="{{ _('HSL lightness value') }}">
+              </div>
+            </label>
+            <button type="button" class="button ghost" data-managed-hsl-reset>{{ _('Reset managed HSL') }}</button>
+            <div class="studio-managed-selection" data-managed-selection-panel hidden tabindex="0"
+                 data-msg-sampling="{{ _('Sampling…') }}"
+                 data-msg-sampled="{{ _('Sampled — accept to apply qualifier') }}"
+                 data-msg-sample-stale="{{ _('Sample is stale. Sample again.') }}"
+                 data-msg-eyedropper="{{ _('Eyedropper: click the preview') }}"
+                 data-msg-object-select="{{ _('Select object: click the subject; Shift+click adds a seed') }}"
+                 data-msg-object-selecting="{{ _('Proposing object…') }}"
+                 data-msg-object-selecting-slow="{{ _('Still proposing… {s}s') }}"
+                 data-msg-object-selected="{{ _('Object proposal accepted · {name}') }}"
+                 data-msg-object-add-seed="{{ _('Shift+click adds a seed · Esc finishes') }}"
+                 data-msg-object-finished="{{ _('Object selection ready — refine on canvas') }}"
+                 data-msg-object-failed="{{ _('Object proposal failed') }}"
+                 data-msg-object-default-name="{{ _('Object') }}"
+                 data-msg-brush="{{ _('Brush: draw on the preview') }}"
+                 data-msg-brush-drawing="{{ _('Brush drawing…') }}"
+                 data-msg-brush-cancelled="{{ _('Brush cancelled') }}"
+                 data-msg-polygon="{{ _('Polygon: click to place points, drag handles to refine, Enter or double-click to close') }}"
+                 data-msg-polygon-drawing="{{ _('Polygon: {count} points — Enter/double-click to close, Esc to cancel') }}"
+                 data-msg-polygon-cancelled="{{ _('Polygon cancelled') }}"
+                 data-msg-polygon-need-points="{{ _('Polygon needs at least 3 points') }}"
+                 data-msg-polygon-dragging="{{ _('Polygon: drag vertex to refine') }}"
+                 data-msg-polygon-edited="{{ _('Polygon vertex updated') }}"
+                 data-msg-saved="{{ _('Selection saved') }}"
+                 data-msg-cleared="{{ _('Selection cleared') }}"
+                 data-msg-sample-meta="{{ _('Sample · rev {rev} · {domain} · frame {frame}') }}"
+                 data-msg-selection="{{ _('Selection · {id} · rev {rev}') }}"
+                 data-msg-selection-bound="{{ _('Active · {id} on {step} · rev {rev}') }}"
+                 data-msg-binding-line="{{ _('{id} → {step}') }}"
+                 data-msg-binding-unbound="{{ _('{id} (not bound)') }}"
+                 data-msg-no-selection="{{ _('No selection · rev {rev}') }}">
+              <p class="hint">{{ _('Masks and qualifiers bind to one step on the same managed grade.') }}</p>
+              <p class="hint">{{ _('Active selection is the one bound under Bind to step. Draw brush paints that selection on the preview. Polygon places editable contour points.') }}</p>
+              <p class="meta-line" data-managed-selection-status role="status" aria-live="polite"></p>
+              <ul class="studio-managed-selection-summary meta-line" data-managed-selection-summary
+                  aria-label="{{ _('Selection bindings') }}" hidden></ul>
+              <label class="studio-inspector-field">
+                <span>{{ _('Mask shape') }}</span>
+                <select data-managed-mask-shape aria-label="{{ _('Mask shape') }}">
+                  <option value="radial">{{ _('Radial') }}</option>
+                  <option value="linear">{{ _('Linear') }}</option>
+                  <option value="brush">{{ _('Brush') }}</option>
+                  <option value="polygon">{{ _('Polygon') }}</option>
+                </select>
+              </label>
+              <label class="studio-inspector-field">
+                <span>{{ _('Feather') }}</span>
+                <input type="range" data-managed-mask-feather min="0" max="0.4" step="0.01" value="0.05" disabled>
+              </label>
+              <label class="studio-inspector-field">
+                <span>{{ _('Qualifier') }}</span>
+                <select data-managed-qualifier-type aria-label="{{ _('Qualifier') }}">
+                  <option value="none">{{ _('None') }}</option>
+                  <option value="rgb">{{ _('RGB') }}</option>
+                  <option value="hsl">{{ _('HSL') }}</option>
+                  <option value="luma">{{ _('Luma') }}</option>
+                </select>
+              </label>
+              <label class="studio-inspector-field studio-inspector-check">
+                <input type="checkbox" data-managed-selection-invert disabled>
+                <span>{{ _('Invert selection') }}</span>
+              </label>
+              <label class="studio-inspector-field">
+                <span>{{ _('Bind to step') }}</span>
+                <select data-managed-selection-bind aria-label="{{ _('Bind to step') }}">
+                  <option value="primaries-v1">{{ _('Primaries') }}</option>
+                  <option value="wheels-v1">{{ _('Wheels') }}</option>
+                  <option value="managed-hsl-v1">{{ _('Managed HSL') }}</option>
+                </select>
+              </label>
+              <div class="studio-managed-selection-tools">
+                <button type="button" class="button ghost" data-managed-eyedropper aria-pressed="false">{{ _('Eyedropper') }}</button>
+                <button type="button" class="button ghost" data-managed-brush-draw aria-pressed="false">{{ _('Draw brush') }}</button>
+                <button type="button" class="button ghost" data-managed-polygon-draw aria-pressed="false">{{ _('Draw polygon') }}</button>
+                <button type="button" class="button ghost" data-managed-eyedropper-accept disabled>{{ _('Accept sample') }}</button>
+              </div>
+              <div class="studio-managed-eyedropper-feedback" aria-live="polite">
+                <span class="studio-managed-eyedropper-swatch" data-managed-eyedropper-swatch></span>
+                <span class="meta-line" data-managed-eyedropper-meta></span>
+              </div>
+              <label class="studio-inspector-field">
+                <span>{{ _('Brush radius') }}</span>
+                <input type="range" data-managed-brush-radius min="0.02" max="0.25" step="0.01" value="0.08" disabled>
+              </label>
+              <label class="studio-inspector-field">
+                <span>{{ _('Brush hardness') }}</span>
+                <input type="range" data-managed-brush-hardness min="0" max="1" step="0.05" value="0.5" disabled>
+              </label>
+              <div class="studio-managed-selection-actions">
+                <button type="button" class="button" data-managed-selection-apply>{{ _('Apply selection') }}</button>
+                <button type="button" class="button ghost" data-managed-selection-clear>{{ _('Clear selection') }}</button>
+              </div>
+            </div>
+            <div class="studio-managed-lut" data-managed-lut-panel hidden>
+              <p class="hint">{{ _('Managed creative LUT uses a local .cube on the same grade. Technical conversion stays separate.') }}</p>
+              <p class="meta-line" data-managed-lut-status role="status" aria-live="polite"></p>
+              <label class="studio-inspector-field">
+                <span>{{ _('Creative LUT asset') }}</span>
+                <select data-managed-lut-asset aria-label="{{ _('Creative LUT asset') }}"></select>
+              </label>
+              <label class="studio-inspector-field">
+                <span>{{ _('LUT strength') }} <span data-managed-lut-strength-value>1.00</span></span>
+                <input type="range" data-managed-lut-strength min="0" max="1" step="0.01" value="1" disabled>
+              </label>
+              <label class="studio-inspector-field studio-inspector-check">
+                <input type="checkbox" data-managed-lut-enable checked disabled>
+                <span>{{ _('Enable creative LUT') }}</span>
+              </label>
+              <div class="studio-managed-lut-actions">
+                <button type="button" class="button" data-managed-lut-apply>{{ _('Apply creative LUT') }}</button>
+                <button type="button" class="button ghost" data-managed-lut-clear>{{ _('Clear creative LUT') }}</button>
+              </div>
+            </div>
+            <div class="studio-managed-curves" data-managed-curve-panel hidden>
+              <p class="hint">{{ _('Curves edit the same managed grade. Double-click to add a point.') }}</p>
+              <p class="meta-line" data-managed-curve-status role="status" aria-live="polite"></p>
+              <label class="studio-inspector-field">
+                <span>{{ _('Curve family') }}</span>
+                <select data-managed-curve-family aria-label="{{ _('Curve family') }}">
+                  <option value="rgb-curves-v1">{{ _('RGB') }}</option>
+                  <option value="luma-curve-v1">{{ _('Luma') }}</option>
+                  <option value="hue-vs-hue-v1">{{ _('Hue vs Hue') }}</option>
+                  <option value="hue-vs-saturation-v1">{{ _('Hue vs Saturation') }}</option>
+                  <option value="hue-vs-luma-v1">{{ _('Hue vs Luma') }}</option>
+                  <option value="luma-vs-saturation-v1">{{ _('Luma vs Saturation') }}</option>
+                  <option value="saturation-vs-saturation-v1">{{ _('Saturation vs Saturation') }}</option>
+                </select>
+              </label>
+              <label class="studio-inspector-field">
+                <span>{{ _('Channel') }}</span>
+                <select data-managed-curve-channel aria-label="{{ _('Channel') }}"></select>
+              </label>
+              <svg class="studio-managed-curve-svg" data-managed-curve-svg viewBox="0 0 220 160" width="220" height="160" role="img" aria-label="{{ _('Curve editor') }}">
+                <rect x="8" y="8" width="204" height="144" class="studio-managed-curve-frame"></rect>
+                <path data-managed-curve-path class="studio-managed-curve-path" d="M8,152 L212,8"></path>
+                <g data-managed-curve-points></g>
+              </svg>
+              <button type="button" class="button ghost" data-managed-curve-reset>{{ _('Reset curve') }}</button>
+            </div>
+          </details>
           <details id="inspector-image-section-basic" class="studio-image-section" open>
             <summary>{{ _('Look & color') }}</summary>
             <div id="inspector-image-adjust">
+              <div class="studio-quick-look-chips" role="radiogroup" aria-label="{{ _('Quick Looks') }}">
+                <button type="button" class="studio-quick-look-chip" role="radio" aria-checked="false"
+                        data-quick-look-chip="natural">{{ _('Natural') }}</button>
+                <button type="button" class="studio-quick-look-chip" role="radio" aria-checked="false"
+                        data-quick-look-chip="cinematic">{{ _('Cinematic') }}</button>
+                <button type="button" class="studio-quick-look-chip" role="radio" aria-checked="false"
+                        data-quick-look-chip="golden_hour">{{ _('Golden Hour') }}</button>
+                <button type="button" class="studio-quick-look-chip" role="radio" aria-checked="false"
+                        data-quick-look-chip="vibrant">{{ _('Vibrant') }}</button>
+                <button type="button" class="studio-quick-look-chip" role="radio" aria-checked="false"
+                        data-quick-look-chip="cool">{{ _('Cool') }}</button>
+                <button type="button" class="studio-quick-look-chip" role="radio" aria-checked="false"
+                        data-quick-look-chip="black_and_white">{{ _('Black & White') }}</button>
+              </div>
               <label class="studio-inspector-field" for="inspector-quick-look">
                 <span>{{ _('Look') }}</span>
                 <select id="inspector-quick-look" aria-label="{{ _('Look') }}"
@@ -916,11 +1484,11 @@
                   <option value="black_and_white">{{ _('Black & White') }}</option>
                 </select>
               </label>
-              <label class="studio-inspector-field studio-frame-motion"
-                     title="{{ _('Preview only. Export keeps the graded picture.') }}">
-                <input type="checkbox" id="inspector-look-compare">
-                <span>{{ _('Show original for comparison') }}</span>
-              </label>
+              <button type="button" class="button ghost" id="inspector-look-compare"
+                      aria-pressed="false" aria-describedby="studio-color-compare-help" disabled>
+                {{ _('Hold to compare') }}
+              </button>
+              <p class="hint" id="studio-color-compare-help">{{ _('Pause outside loop blends. Hold with the mouse, Space or Enter. Technical conversion stays on.') }}</p>
               <label class="studio-inspector-field">
                 <span class="studio-image-adjust-label">
                   <span>{{ _('Brightness') }}</span>
@@ -957,7 +1525,7 @@
                       title="{{ _('Also resets Fine-tune tonals (highlights, shadows, blacks). Sharpen and denoise stay.') }}">{{ _('Reset adjustments') }}</button>
             </div>
           </details>
-          <details id="inspector-image-section-hsl" class="studio-image-section" open>
+          <details id="inspector-image-section-hsl" class="studio-image-section">
             <summary>{{ _('HSL color mixer') }}</summary>
             <div id="inspector-hsl">
               <div class="studio-hsl-swatches" role="tablist" aria-label="{{ _('Color range') }}">
@@ -987,29 +1555,41 @@
                         title="{{ _('Magenta') }}" aria-label="{{ _('Magenta') }}"></button>
               </div>
               <p class="hint">{{ _('Adjust one color range without changing the others. Neutral values leave the picture unchanged.') }}</p>
-              <label class="studio-inspector-field">
+              <label class="studio-inspector-field studio-slider-number-field">
                 <span class="studio-image-adjust-label">
                   <span>{{ _('Hue') }}</span>
-                  <span class="studio-image-adjust-value" id="inspector-hsl-hue-value">0</span>
                 </span>
-                <input type="range" id="inspector-hsl-hue" min="-100" max="100" step="1" value="0"
-                       aria-label="{{ _('Hue') }}">
+                <div class="studio-slider-number-row">
+                  <input type="range" id="inspector-hsl-hue" min="-100" max="100" step="1" value="0"
+                         aria-label="{{ _('Hue') }}">
+                  <input type="number" id="inspector-hsl-hue-number" class="studio-slider-number-input"
+                         min="-100" max="100" step="1" value="0" inputmode="numeric"
+                         aria-label="{{ _('Hue value') }}">
+                </div>
               </label>
-              <label class="studio-inspector-field">
+              <label class="studio-inspector-field studio-slider-number-field">
                 <span class="studio-image-adjust-label">
                   <span>{{ _('Saturation') }}</span>
-                  <span class="studio-image-adjust-value" id="inspector-hsl-saturation-value">0</span>
                 </span>
-                <input type="range" id="inspector-hsl-saturation" min="-100" max="100" step="1" value="0"
-                       aria-label="{{ _('Saturation') }}">
+                <div class="studio-slider-number-row">
+                  <input type="range" id="inspector-hsl-saturation" min="-100" max="100" step="1" value="0"
+                         aria-label="{{ _('Saturation') }}">
+                  <input type="number" id="inspector-hsl-saturation-number" class="studio-slider-number-input"
+                         min="-100" max="100" step="1" value="0" inputmode="numeric"
+                         aria-label="{{ _('Saturation value') }}">
+                </div>
               </label>
-              <label class="studio-inspector-field">
+              <label class="studio-inspector-field studio-slider-number-field">
                 <span class="studio-image-adjust-label">
                   <span>{{ _('Luminance') }}</span>
-                  <span class="studio-image-adjust-value" id="inspector-hsl-luminance-value">0</span>
                 </span>
-                <input type="range" id="inspector-hsl-luminance" min="-100" max="100" step="1" value="0"
-                       aria-label="{{ _('Luminance') }}">
+                <div class="studio-slider-number-row">
+                  <input type="range" id="inspector-hsl-luminance" min="-100" max="100" step="1" value="0"
+                         aria-label="{{ _('Luminance') }}">
+                  <input type="number" id="inspector-hsl-luminance-number" class="studio-slider-number-input"
+                         min="-100" max="100" step="1" value="0" inputmode="numeric"
+                         aria-label="{{ _('Luminance value') }}">
+                </div>
               </label>
               <div class="studio-hsl-actions">
                 <button type="button" class="button ghost" id="inspector-hsl-reset">{{ _('Reset this color') }}</button>
@@ -1017,7 +1597,7 @@
               </div>
             </div>
           </details>
-          <details id="inspector-image-section-color-wheels" class="studio-image-section" open>
+          <details id="inspector-image-section-color-wheels" class="studio-image-section">
             <summary>{{ _('Color Grading') }}</summary>
             <div id="inspector-color-wheels">
               <p class="hint">{{ _('Drag the point in each wheel. The centre is neutral; the angle sets the hue direction and the distance sets the strength.') }}</p>
@@ -1152,6 +1732,51 @@
                 </div>
               </div>
             </div>
+          </details>
+          <details id="inspector-image-section-scopes" class="studio-image-section" data-scope-fixture-mode="0"
+                   data-scope-fixture-disclosure="{{ _('Test patterns only. Not a measurement of your media.')|e }}"
+                   data-scope-unavailable-disclosure="{{ _('Live scopes wait for a graded preview. Display pixels are not used as measurements. Saved grades and export stay unchanged.')|e }}"
+                   data-scope-live-disclosure="{{ _('Live measurement for the selected clip.')|e }}"
+                   data-scope-waiting="{{ _('No live scope tap yet')|e }}"
+                   data-scope-dropped="{{ _('Dropped frames: {count}')|e }}"
+                   data-scope-source-fixture="{{ _('Test pattern — not a media measurement')|e }}"
+                   data-scope-source-live="{{ _('Live measurement')|e }}"
+                   data-scope-source-composite="{{ _('Project composite tap')|e }}"
+                   data-scope-source-downsampled="{{ _('Downsampled measurement')|e }}">
+            <summary>{{ _('Scopes') }}</summary>
+            <p class="hint" data-scope-disclosure role="note">{{ _('Live scopes wait for a graded preview. Display pixels are not used as measurements. Saved grades and export stay unchanged.') }}</p>
+            <div class="studio-scopes-toolbar" role="group" aria-label="{{ _('Scope tools') }}">
+              <div class="studio-scopes-kinds" data-scope-kinds role="group" aria-label="{{ _('Scope type') }}">
+                <button type="button" class="studio-scopes-kind-btn is-active" data-scope-kind="histogram"
+                        aria-pressed="true">{{ _('Histogram') }}</button>
+                <button type="button" class="studio-scopes-kind-btn" data-scope-kind="waveform"
+                        aria-pressed="false">{{ _('Waveform') }}</button>
+                <button type="button" class="studio-scopes-kind-btn" data-scope-kind="parade"
+                        aria-pressed="false">{{ _('RGB Parade') }}</button>
+                <button type="button" class="studio-scopes-kind-btn" data-scope-kind="vectorscope"
+                        aria-pressed="false">{{ _('Vectorscope') }}</button>
+              </div>
+            </div>
+            <canvas class="studio-scopes-canvas" data-scope-canvas width="320" height="180"
+                    role="img" aria-label="{{ _('Scope display') }}"></canvas>
+            <p class="meta-line" data-scope-status role="status" aria-live="polite"></p>
+            <p class="meta-line" data-scope-dropped></p>
+            <label class="studio-inspector-field studio-frame-motion">
+              <input type="checkbox" data-scope-fixture-enable>
+              <span>{{ _('Show test pattern') }}</span>
+            </label>
+            <label class="studio-inspector-field" for="inspector-scope-fixture">
+              <span>{{ _('Test pattern') }}</span>
+              <select id="inspector-scope-fixture" data-scope-fixture aria-label="{{ _('Test pattern') }}">
+                <option value="color-bars">{{ _('Color bars') }}</option>
+                <option value="black">{{ _('Black') }}</option>
+                <option value="gray">{{ _('Mid gray') }}</option>
+                <option value="red">{{ _('Red') }}</option>
+                <option value="green">{{ _('Green') }}</option>
+                <option value="blue">{{ _('Blue') }}</option>
+              </select>
+            </label>
+            <p class="hint">{{ _('Scopes never change the saved grade or export. Histogram uses 256 bins. Waveform and parade use Y′ / R′G′B′. Vectorscope uses BT.709 Cb/Cr.') }}</p>
           </details>
           <details id="inspector-image-section-profile" class="studio-image-section">
             <summary>{{ _('Camera profile & LUTs') }}</summary>
@@ -1505,6 +2130,13 @@
             <option value="cut">{{ _('Cut') }}</option>
             <option value="fade_black">{{ _('Fade through black') }}</option>
             <option value="crossfade">{{ _('Crossfade') }}</option>
+            <optgroup label="{{ _('Drone pack') }}">
+              <option value="blur_dissolve">{{ _('Blur dissolve') }}</option>
+              <option value="soft_wipe_left">{{ _('Soft wipe left') }}</option>
+              <option value="soft_wipe_right">{{ _('Soft wipe right') }}</option>
+              <option value="soft_wipe_up">{{ _('Soft wipe up') }}</option>
+              <option value="soft_wipe_down">{{ _('Soft wipe down') }}</option>
+            </optgroup>
           </select>
         </label>
         <label class="studio-inspector-field" id="inspector-transition-duration-wrap">
@@ -1554,6 +2186,41 @@
         <p class="hint">{{ _('Drag the left edge of the first song to place the whole sequential soundtrack later. Songs still play one after another, and source files stay unchanged.') }}</p>
       </div>
 
+      <div class="studio-inspector-panel" id="inspector-sfx" hidden>
+        <p class="studio-inspector-kind">{{ _('Sound effect') }}</p>
+        <p><strong data-field="sfx-name"></strong></p>
+        <label class="studio-inspector-field">
+          <span>{{ _('Start on Story (s)') }}</span>
+          <input type="number" id="inspector-sfx-start" min="0" step="0.1" value="0">
+        </label>
+        <label class="studio-inspector-field">
+          <span>{{ _('Source in (s)') }}</span>
+          <input type="number" id="inspector-sfx-source-in" min="0" step="0.1" value="0">
+        </label>
+        <label class="studio-inspector-field">
+          <span>{{ _('Source out (s)') }}</span>
+          <input type="number" id="inspector-sfx-source-out" min="0" step="0.1" value="0">
+        </label>
+        <label class="studio-inspector-field">
+          <span>{{ _('Volume') }}</span>
+          <input type="range" id="inspector-sfx-volume" min="0" max="100" value="80">
+        </label>
+        <label class="studio-inspector-field">
+          <span>{{ _('Fade in (s)') }}</span>
+          <input type="number" id="inspector-sfx-fade-in" min="0" max="10" step="0.1" value="0">
+        </label>
+        <label class="studio-inspector-field">
+          <span>{{ _('Fade out (s)') }}</span>
+          <input type="number" id="inspector-sfx-fade-out" min="0" max="10" step="0.1" value="0">
+        </label>
+        <button type="button" class="button ghost studio-icon-button" id="inspector-sfx-remove"
+                title="{{ _('Remove') }}" aria-label="{{ _('Remove') }}">
+          {{ lucide('trash-2') }}
+          <span class="studio-btn-label">{{ _('Remove') }}</span>
+        </button>
+        <p class="hint">{{ _('SFX clips sit freely on the Story clock and mix with music. Loud stacks can clip — lower the volume. Source files stay unchanged.') }}</p>
+      </div>
+
       <div class="studio-inspector-panel" id="inspector-titlecard" hidden>
         <p class="studio-inspector-kind">{{ _('Title card') }}</p>
         <label class="studio-inspector-field">
@@ -1585,8 +2252,260 @@
           </button>
         </form>
       </div>
+
+      <div class="studio-inspector-panel" id="inspector-collage" hidden>
+        <p class="studio-inspector-kind">{{ _('Collage') }}</p>
+        <p class="hint">{{ _('Pick where you want more cells (left, right, or bottom), drag dividers to fine-tune, then add media. Click a cell to grade it.') }}</p>
+        <label class="studio-inspector-field">
+          <span>{{ _('Duration (s)') }}</span>
+          <input type="number" id="inspector-collage-duration" min="1" max="120" step="0.1" inputmode="decimal"
+                 aria-label="{{ _('Collage duration in seconds') }}">
+        </label>
+        <div class="studio-inspector-field">
+          <span id="inspector-collage-layout-label">{{ _('Layout') }}</span>
+          <div class="studio-collage-presets" id="inspector-collage-presets" role="radiogroup"
+               aria-labelledby="inspector-collage-layout-label">
+            <button type="button" class="studio-collage-preset" role="radio" aria-checked="true"
+                    data-collage-preset="1+1" title="{{ _('Two cells side by side') }}">
+              <span class="studio-collage-preset-thumb" data-layout="1+1" aria-hidden="true">
+                <i></i><i></i>
+              </span>
+              <span class="studio-collage-preset-label">{{ _('Side by side') }}</span>
+            </button>
+            <button type="button" class="studio-collage-preset" role="radio" aria-checked="false"
+                    data-collage-preset="2+1" title="{{ _('More cells on the left') }}">
+              <span class="studio-collage-preset-thumb" data-layout="2+1" aria-hidden="true">
+                <i></i><i></i><i></i>
+              </span>
+              <span class="studio-collage-preset-label">{{ _('More on the left') }}</span>
+            </button>
+            <button type="button" class="studio-collage-preset" role="radio" aria-checked="false"
+                    data-collage-preset="1+2" title="{{ _('More cells on the right') }}">
+              <span class="studio-collage-preset-thumb" data-layout="1+2" aria-hidden="true">
+                <i></i><i></i><i></i>
+              </span>
+              <span class="studio-collage-preset-label">{{ _('More on the right') }}</span>
+            </button>
+            <button type="button" class="studio-collage-preset" role="radio" aria-checked="false"
+                    data-collage-preset="2x2" title="{{ _('Four cells in a grid') }}">
+              <span class="studio-collage-preset-thumb" data-layout="2x2" aria-hidden="true">
+                <i></i><i></i><i></i><i></i>
+              </span>
+              <span class="studio-collage-preset-label">{{ _('2×2 grid') }}</span>
+            </button>
+            <button type="button" class="studio-collage-preset" role="radio" aria-checked="false"
+                    data-collage-preset="3x2" title="{{ _('Six cells in two rows') }}">
+              <span class="studio-collage-preset-thumb" data-layout="3x2" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i><i></i>
+              </span>
+              <span class="studio-collage-preset-label">{{ _('More on top and bottom') }}</span>
+            </button>
+            <button type="button" class="studio-collage-preset" role="radio" aria-checked="false"
+                    data-collage-preset="1+2+1" title="{{ _('One on top, two in the middle, one at the bottom') }}">
+              <span class="studio-collage-preset-thumb" data-layout="1+2+1" aria-hidden="true">
+                <i></i><i></i><i></i><i></i>
+              </span>
+              <span class="studio-collage-preset-label">{{ _('More in the middle') }}</span>
+            </button>
+            <button type="button" class="studio-collage-preset" role="radio" aria-checked="false"
+                    data-collage-preset="3|2" title="{{ _('Three cells on the left, two on the right') }}">
+              <span class="studio-collage-preset-thumb" data-layout="3|2" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i>
+              </span>
+              <span class="studio-collage-preset-label">{{ _('Three left, two right') }}</span>
+            </button>
+            <button type="button" class="studio-collage-preset" role="radio" aria-checked="false"
+                    data-collage-preset="3|1+2"
+                    title="{{ _('Three cells on the left, one tall cell on the right, two along the bottom') }}">
+              <span class="studio-collage-preset-thumb" data-layout="3|1+2" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i><i></i>
+              </span>
+              <span class="studio-collage-preset-label">{{ _('Three left, tall right, two bottom') }}</span>
+            </button>
+          </div>
+          <p class="hint">{{ _('Templates are a starting point. Then add a row or column, or select a cell and split it further. Drag dividers to resize.') }}</p>
+          <select id="inspector-collage-preset" hidden aria-hidden="true" tabindex="-1">
+            <option value="1+1">1+1</option>
+            <option value="2+1">2+1</option>
+            <option value="1+2">1+2</option>
+            <option value="2x2">2x2</option>
+            <option value="3x2">3x2</option>
+            <option value="1+2+1">1+2+1</option>
+            <option value="3|2">3|2</option>
+            <option value="3|1+2">3|1+2</option>
+          </select>
+        </div>
+        <div class="studio-inspector-actions" id="inspector-collage-build-actions">
+          <p class="studio-inspector-kind">{{ _('Build further') }}</p>
+          <div class="studio-collage-build-row">
+            <button type="button" class="button" id="inspector-collage-add-row">{{ _('Add row below') }}</button>
+            <button type="button" class="button ghost" id="inspector-collage-add-column">{{ _('Add column right') }}</button>
+          </div>
+          <p class="hint">{{ _('Adds empty cells to the whole collage. Select a cell below to split only that tile.') }}</p>
+        </div>
+        <label class="studio-inspector-field">
+          <span>{{ _('Aspect') }}</span>
+          <select id="inspector-collage-aspect" aria-label="{{ _('Aspect') }}">
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
+            <option value="1:1">1:1</option>
+          </select>
+        </label>
+        <label class="studio-inspector-field">
+          <span>{{ _('Gap (px)') }}</span>
+          <input type="number" id="inspector-collage-gap" min="0" max="200" step="1" inputmode="numeric"
+                 aria-label="{{ _('Gap between cells in pixels') }}">
+        </label>
+        <label class="studio-inspector-field">
+          <span>{{ _('Background') }}</span>
+          <input type="color" id="inspector-collage-background" value="#0a0c0e"
+                 aria-label="{{ _('Collage background color') }}">
+        </label>
+        <div class="studio-inspector-actions" id="inspector-collage-media-actions">
+          <p class="studio-inspector-kind">{{ _('Media') }}</p>
+          <button type="button" class="button" id="inspector-collage-from-library">{{ _('From library') }}</button>
+          <button type="button" class="button ghost" id="inspector-collage-from-computer">{{ _('From this computer') }}</button>
+        </div>
+        <div class="studio-inspector-actions" id="inspector-collage-cell-actions" hidden>
+          <p class="studio-inspector-kind">{{ _('Selected cell') }}</p>
+          <div class="studio-collage-build-row">
+            <button type="button" class="button" id="inspector-collage-split-h">{{ _('Split into 2 side by side') }}</button>
+            <button type="button" class="button ghost" id="inspector-collage-split-v">{{ _('Split into 2 stacked') }}</button>
+          </div>
+          <div class="studio-collage-build-row">
+            <button type="button" class="button ghost" id="inspector-collage-split-h3">{{ _('Split into 3 side by side') }}</button>
+            <button type="button" class="button ghost" id="inspector-collage-split-v3">{{ _('Split into 3 stacked') }}</button>
+          </div>
+          <p class="hint">{{ _('Splits only this cell into more tiles. Media stays on the first new cell.') }}</p>
+          <button type="button" class="button ghost" id="inspector-collage-clear-cell">{{ _('Clear media') }}</button>
+          <button type="button" class="button ghost" id="inspector-collage-remove-cell">{{ _('Remove cell') }}</button>
+          <label class="studio-inspector-field">
+            <span>{{ _('Fit') }}</span>
+            <select id="inspector-collage-fit" aria-label="{{ _('Cell fit mode') }}">
+              <option value="fill">{{ _('Fill') }}</option>
+              <option value="fit">{{ _('Fit') }}</option>
+            </select>
+          </label>
+          <p class="hint">{{ _('Click a cell photo to open framing. Drag the orange frame to move it; drag the handles to set width and height freely. The collage aspect adapts when possible. Looks, HSL, and LUTs are in the same dialog for this cell.') }}</p>
+          <button type="button" class="button" id="inspector-collage-open-frame">{{ _('Adjust framing…') }}</button>
+          <label class="studio-inspector-field">
+            <span>{{ _('Zoom') }}</span>
+            <input type="range" id="inspector-collage-zoom" min="1" max="3" step="0.05" value="1"
+                   aria-label="{{ _('Cell zoom') }}">
+          </label>
+          <label class="studio-inspector-field">
+            <span>{{ _('Pan X') }}</span>
+            <input type="range" id="inspector-collage-pan-x" min="0" max="1" step="0.01" value="0.5"
+                   aria-label="{{ _('Cell pan horizontal') }}">
+          </label>
+          <label class="studio-inspector-field">
+            <span>{{ _('Pan Y') }}</span>
+            <input type="range" id="inspector-collage-pan-y" min="0" max="1" step="0.01" value="0.5"
+                   aria-label="{{ _('Cell pan vertical') }}">
+          </label>
+        </div>
+        <div class="studio-inspector-actions" id="inspector-collage-export-actions">
+          <p class="studio-inspector-kind">{{ _('Still export') }}</p>
+          <p class="hint">{{ _('Photo-only collages: export a PNG or JPEG here. Story export always makes an MP4 of the whole memory.') }}</p>
+          <label class="studio-inspector-field">
+            <span>{{ _('Format') }}</span>
+            <select id="inspector-collage-export-format" aria-label="{{ _('Collage still export format') }}">
+              <option value="png">PNG</option>
+              <option value="jpeg">JPEG</option>
+            </select>
+          </label>
+          <button type="button" class="button" id="inspector-collage-export">{{ _('Export still (PNG/JPEG)') }}</button>
+          <p class="hint" id="inspector-collage-export-status" hidden></p>
+        </div>
+        <form method="post" id="inspector-collage-remove-form" class="studio-inspector-remove"
+              {% if initial_remove_id %}action="/studio/{{ initial_remove_id }}/remove"{% endif %}>
+          <button type="submit" class="button ghost studio-icon-button"
+                  {% if initial_remove_id %}formaction="/studio/{{ initial_remove_id }}/remove"{% endif %}
+                  title="{{ _('Remove from story') }}" aria-label="{{ _('Remove from story') }}">
+            {{ lucide('trash-2') }}
+            <span class="studio-btn-label">{{ _('Remove from story') }}</span>
+          </button>
+        </form>
+      </div>
     </aside>
   </div>
+  <dialog id="studio-collage-frame-dialog"
+          class="studio-export-dialog studio-collage-frame-dialog"
+          aria-labelledby="studio-collage-frame-title">
+    <div class="studio-export-form studio-collage-frame-form">
+      <div class="studio-collage-frame-header">
+        <h2 id="studio-collage-frame-title">{{ _('Adjust cell framing') }}</h2>
+        <div class="studio-collage-frame-replace" role="group" aria-label="{{ _('Replace cell media') }}">
+          <button type="button" class="button ghost" id="studio-collage-frame-from-library">{{ _('From library') }}</button>
+          <button type="button" class="button ghost" id="studio-collage-frame-from-computer">{{ _('From this computer') }}</button>
+        </div>
+      </div>
+      <p class="hint">{{ _('The full photo is shown. Drag the orange frame to move it; use the handles to set width and height freely. Mouse wheel scales the frame. Looks, HSL, and LUTs for this cell are on the right. Use From library or From this computer to replace the photo.') }}</p>
+      <div class="studio-collage-frame-body">
+        <div class="studio-collage-frame-main">
+          <div class="studio-collage-frame-stage" id="studio-collage-frame-stage">
+            <img id="studio-collage-frame-image" alt="" draggable="false">
+            <div class="studio-collage-frame-viewport" id="studio-collage-frame-viewport" aria-hidden="true"></div>
+          </div>
+          <div class="studio-collage-frame-controls">
+            <label class="studio-inspector-field">
+              <span>{{ _('Fit') }}</span>
+              <select id="studio-collage-frame-fit" aria-label="{{ _('Cell fit mode') }}">
+                <option value="fill">{{ _('Fill') }}</option>
+                <option value="fit">{{ _('Fit') }}</option>
+              </select>
+            </label>
+            <label class="studio-inspector-field">
+              <span>{{ _('Zoom') }}</span>
+              <input type="range" id="studio-collage-frame-zoom" min="1" max="3" step="0.05" value="1"
+                     aria-label="{{ _('Cell zoom') }}">
+            </label>
+          </div>
+        </div>
+        <div class="studio-collage-frame-color" id="studio-collage-frame-color"
+             aria-label="{{ _('Look & color') }}"></div>
+      </div>
+      <div class="studio-export-actions studio-collage-frame-actions">
+        <button type="button" class="button ghost" id="studio-collage-frame-cancel">{{ _('Cancel') }}</button>
+        <button type="button" class="button" id="studio-collage-frame-apply">{{ _('Apply framing') }}</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="studio-collage-source-dialog"
+          class="studio-export-dialog studio-collage-source-dialog"
+          aria-labelledby="studio-collage-source-title">
+    <div class="studio-export-form studio-collage-source-form">
+      <h2 id="studio-collage-source-title">{{ _('Add media to cell') }}</h2>
+      <p class="hint">{{ _('Choose a photo or video for this empty cell.') }}</p>
+      <div class="studio-export-actions studio-collage-source-actions">
+        <button type="button" class="button" id="studio-collage-source-library">{{ _('From library') }}</button>
+        <button type="button" class="button ghost" id="studio-collage-source-computer">{{ _('From this computer') }}</button>
+        <button type="button" class="button ghost" id="studio-collage-source-cancel">{{ _('Cancel') }}</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="studio-collage-library-dialog"
+          class="studio-export-dialog photo-combine-dialog photo-combine-library-dialog studio-collage-library-dialog"
+          aria-labelledby="studio-collage-library-title">
+    {# Not method=dialog: Enter/submit must not close without commitLibrarySelection. #}
+    <div class="studio-export-form photo-combine-library-form studio-collage-library-form">
+      <h2 id="studio-collage-library-title">{{ _('Choose from library') }}</h2>
+      <p class="hint">{{ _('Select photos and videos, then confirm with Add to collage. They fill empty cells in order, or replace the selected cell first.') }}</p>
+      <label class="studio-inspector-field" for="studio-collage-library-filter">
+        <span>{{ _('Filter') }}</span>
+        <input type="search" id="studio-collage-library-filter" autocomplete="off"
+               placeholder="{{ _('Filter by filename') }}"
+               aria-label="{{ _('Filter library media') }}">
+      </label>
+      <div id="studio-collage-library-grid" class="photo-combine-picker-grid" role="listbox"
+           aria-multiselectable="true" aria-label="{{ _('Library media') }}"></div>
+      <p id="studio-collage-library-empty" class="hint" hidden>{{ _('No matching photos or videos.') }}</p>
+      <div class="studio-export-actions studio-collage-library-actions">
+        <button type="button" class="button ghost" id="studio-collage-library-cancel">{{ _('Cancel') }}</button>
+        <button type="button" class="button" id="studio-collage-library-add" disabled>{{ _('Add to collage') }}</button>
+      </div>
+    </div>
+  </dialog>
   {% else %}
   <div class="studio-project-landing">
     <p class="hint">{{ _('Switch, create, or manage Studio projects. Source media files stay unchanged.') }}</p>
@@ -1648,5 +2567,5 @@
 </section>
 {% endblock %}
 {% block scripts %}
-<script type="module" src="/static/js/studio.js"></script>
+<script type="module" src="/static/js/studio.js?v=collage-looks-keep-1"></script>
 {% endblock %}
