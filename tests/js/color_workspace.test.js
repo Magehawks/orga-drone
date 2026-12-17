@@ -54,6 +54,7 @@ test("grade summary lists HSL, wheels, LUT, detail and black-and-white activity"
     {
       lookId: "",
       basicActive: false,
+      managedActive: true,
       conversionOn: true,
       creativeLutOn: true,
       hslActive: true,
@@ -63,6 +64,7 @@ test("grade summary lists HSL, wheels, LUT, detail and black-and-white activity"
       bwActive: true,
     },
     {
+      managed: "Managed color on",
       conversion: "Camera conversion on",
       creativeLut: "Creative LUT on",
       hsl: "HSL active",
@@ -73,6 +75,7 @@ test("grade summary lists HSL, wheels, LUT, detail and black-and-white activity"
     }
   );
   assert.deepEqual(parts, [
+    "Managed color on",
     "Camera conversion on",
     "Creative LUT on",
     "HSL active",

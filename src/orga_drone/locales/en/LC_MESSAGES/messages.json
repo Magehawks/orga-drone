@@ -1345,5 +1345,16 @@
   "Select object: click the subject; Shift+click adds a seed": "Select object: click the subject; Shift+click adds a seed",
   "Still proposing… {s}s": "Still proposing… {s}s",
   "Shift+click adds a seed · Esc finishes": "Shift+click adds a seed · Esc finishes",
-  "Object selection ready — refine on canvas": "Object selection ready — refine on canvas"
+  "Object selection ready — refine on canvas": "Object selection ready — refine on canvas",
+  "Compact": "Compact",
+  "Managed color on": "Managed color on",
+  "Quick filters": "Quick filters",
+  "Drone only": "Drone only",
+  "Drone photos": "Drone photos",
+  "Drone videos": "Drone videos",
+  "New album name": "New album name",
+  "New album": "New album",
+  "Existing album": "Existing album",
+  "Keep the selection as an album for a photo book or later Studio work.": "Keep the selection as an album for a photo book or later Studio work.",
+  "Added %(added)s to album (%(skipped)s already there).": "Added %(added)s to album (%(skipped)s already there)."
 }

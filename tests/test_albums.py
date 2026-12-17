@@ -276,3 +276,130 @@ def test_http_album_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     assert _studio_counts(db) == studio_before
     missing = client.get(f"/albums/{album_id}")
     assert missing.status_code == 404
+
+
+def test_browse_album_bulk_add_and_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clear_catalog_cache()
+    monkeypatch.setattr(
+        "orga_drone.app.settings",
+        Settings(data_dir=tmp_path / "data"),
+    )
+    from orga_drone.app import create_app
+
+    app = create_app()
+    db: Database = app.state.db
+    lib = tmp_path / "lib"
+    photos = []
+    for i in range(3):
+        path = lib / f"DJI_{i:04d}.JPG"
+        _jpeg(path)
+        photos.append(path)
+    _index(db, lib)
+    media_ids = []
+    for path in photos:
+        media = db.find_media_by_path(str(path.resolve()))
+        assert media is not None
+        media_ids.append(media.id)
+
+    client = TestClient(app)
+    client.cookies.set("lang", "en")
+
+    browse = client.get("/browse")
+    assert browse.status_code == 200
+    assert 'id="browse-bulk-album"' in browse.text
+    assert "Drone only" in browse.text
+    assert 'action="/browse/albums/add-bulk"' in browse.text
+
+    api = client.get("/api/albums")
+    assert api.status_code == 200
+    assert api.json() == {"albums": []}
+
+    created = client.post(
+        "/browse/albums/add-bulk",
+        data={
+            "return_to": "/browse",
+            "album_title": "Photo book picks",
+            "media_ids": [str(media_ids[0]), str(media_ids[1])],
+        },
+        follow_redirects=False,
+    )
+    assert created.status_code == 303
+    loc = created.headers["location"]
+    assert "/albums/" in loc
+    assert "msg=album_bulk_added" in loc
+    assert "added=2" in loc
+    assert "skipped=0" in loc
+
+    albums = db.list_albums()
+    assert len(albums) == 1
+    album_id = albums[0].id
+    assert albums[0].title == "Photo book picks"
+    assert len(db.list_album_items(album_id)) == 2
+
+    listed = client.get("/api/albums")
+    assert listed.status_code == 200
+    assert listed.json() == {"albums": [{"id": album_id, "title": "Photo book picks"}]}
+
+    again = client.post(
+        "/browse/albums/add-bulk",
+        data={
+            "return_to": "/browse",
+            "album_id": str(album_id),
+            "media_ids": [str(media_ids[0]), str(media_ids[2])],
+        },
+        follow_redirects=False,
+    )
+    assert again.status_code == 303
+    assert f"/albums/{album_id}" in again.headers["location"]
+    assert "added=1" in again.headers["location"]
+    assert "skipped=1" in again.headers["location"]
+    assert len(db.list_album_items(album_id)) == 3
+
+    page = client.get(again.headers["location"])
+    assert page.status_code == 200
+    assert "Added 1 to album (1 already there)." in page.text
+
+
+def test_suggest_studio_project_title_uses_place_and_date(tmp_path: Path) -> None:
+    import json
+
+    from orga_drone.app import suggest_studio_project_title
+
+    db = Database(tmp_path / "t.sqlite3")
+    root = tmp_path / "lib"
+    root.mkdir()
+    root_id = db.add_root(root, label="t")
+    photo = root / "DJI_0099.JPG"
+    _jpeg(photo)
+    mid = db.upsert_media(
+        {
+            "root_id": root_id,
+            "primary_asset_id": None,
+            "kind": "photo",
+            "filename": photo.name,
+            "path": str(photo.resolve()),
+            "size_bytes": 100,
+            "duration_s": None,
+            "recorded_at": "2024-08-12T10:00:00",
+            "sequence": None,
+            "mode": None,
+            "drone_model": "Mini 4 Pro",
+            "camera_model": None,
+            "latitude": 48.1,
+            "longitude": 11.5,
+            "abs_alt": None,
+            "has_srt": 0,
+            "has_lrf": 0,
+            "track_json": None,
+            "place_json": json.dumps(
+                {"city": "Munich", "region": "Bavaria", "country": "DE"}
+            ),
+        }
+    )
+    item = db.get_media(mid)
+    assert item is not None
+    assert item.place and item.place.get("city") == "Munich"
+    assert suggest_studio_project_title(db, [mid]) == "Munich 2024-08-12"
+    assert suggest_studio_project_title(db, [999999], fallback="Your story") == "Your story"

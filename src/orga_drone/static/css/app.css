@@ -1353,6 +1353,17 @@ button.cta, .button.cta {
   font-size: 0.8rem;
   white-space: nowrap;
 }
+.browse-quick-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0 0 0.65rem;
+}
+.browse-quick-filters .button.is-active,
+.browse-quick-filters .button[aria-current="page"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
 .browse-bulk-bar {
   display: flex;
   flex-wrap: wrap;
@@ -1445,14 +1456,19 @@ button.cta, .button.cta {
 }
 .card > .browse-select {
   position: absolute;
-  z-index: 3;
-  top: 0.45rem;
-  right: 0.45rem;
+  /* Above kind/session badges so multi-select stays clickable (#UX24). */
+  z-index: 5;
+  top: 0.4rem;
+  right: 0.4rem;
   left: auto;
-  padding: 0.2rem;
+  padding: 0.35rem;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  background: color-mix(in srgb, var(--panel) 88%, transparent);
   border: 1px solid var(--border);
+  pointer-events: auto;
+}
+.browse-main.has-selection .card-studio {
+  display: none;
 }
 .browse-select-col {
   width: 2rem;
@@ -1787,8 +1803,9 @@ button.cta, .button.cta {
 }
 
 .studio-workspace {
-  --studio-browser-width: 16rem;
-  --studio-inspector-width: 17rem;
+  --studio-browser-width: 15rem;
+  /* Slightly wider inspector; preview still gets the flex centre column. */
+  --studio-inspector-width: 19rem;
   flex: 1;
   display: grid;
   grid-template-columns: var(--studio-browser-width) minmax(0, 1fr) var(--studio-inspector-width);
@@ -1836,8 +1853,8 @@ button.cta, .button.cta {
 .studio-creator.is-photo-context .studio-transport [data-transport="remove"] {
   display: none;
 }
-.studio-creator.is-photo-context #inspector-managed-color {
-  order: -1;
+.studio-creator.is-photo-context .studio-image-panel[data-image-mode="pro"] #inspector-managed-color {
+  order: 2;
 }
 .studio-creator.is-photo-context #inspector-image-panel {
   display: flex;
@@ -1845,6 +1862,7 @@ button.cta, .button.cta {
 }
 .studio-creator.is-photo-context .studio-preview {
   padding: 0.35rem 0.45rem 0.55rem;
+  min-height: min(58vh, 32rem);
 }
 
 .studio-photo-still-export {
@@ -2238,7 +2256,8 @@ button.cta, .button.cta {
 .studio-add-media { width: 100%; text-align: center; }
 
 .studio-stage {
-  --studio-story-height: 22rem;
+  /* Keep timeline usable without starving the color preview (#UX24). */
+  --studio-story-height: 16rem;
   /* Story track body ~64px; compact mode drops to ~56px without changing timing. */
   --studio-story-track-height: 4rem;
   --studio-edge-hit: 20px;
@@ -2256,7 +2275,7 @@ button.cta, .button.cta {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 0;
+  min-height: min(42vh, 22rem);
   padding: 0.15rem 0.25rem;
   container-type: size;
   overflow: hidden;
@@ -2415,6 +2434,16 @@ video.studio-preview-media.studio-preview-layer-b {
   flex-direction: column;
   gap: 0.15rem;
   min-width: 0;
+}
+/* Creative: Looks + basic sliders first. Managed stays Pro-only chrome. */
+.studio-image-panel #inspector-image-section-basic {
+  order: 1;
+}
+.studio-image-panel #inspector-managed-color {
+  order: 3;
+}
+.studio-image-panel[data-image-mode="creative"] #inspector-managed-color {
+  display: none;
 }
 .studio-image-mode {
   display: flex;
@@ -3640,11 +3669,28 @@ img.studio-preview-media,
 .studio-timeline-toolbar {
   display: flex;
   align-items: center;
-  gap: 0.35rem;
+  flex-wrap: wrap;
+  gap: 0.3rem;
   margin: 0 0 0.45rem 4.25rem;
+  max-width: calc(100% - 4.5rem);
 }
 .studio-timeline-toolbar .studio-transport-btn {
   min-width: 1.75rem;
+}
+/* Icon-first toolbar: keep aria/title, drop colliding long labels (#UX24). */
+.studio-timeline-toolbar .studio-btn-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.studio-timeline-toolbar .studio-icon-button {
+  position: relative;
 }
 #studio-timeline-fit {
   min-width: auto;
@@ -4949,14 +4995,17 @@ html.is-edge-drag * {
   backdrop-filter: blur(6px);
 }
 .thumb .badge.flow {
-  left: auto;
-  right: 0.55rem;
+  /* Keep left stack under the kind badge — never cover the select checkbox. */
+  left: 0.55rem;
+  right: auto;
+  top: 2.05rem;
   background: color-mix(in srgb, var(--accent) 88%, transparent);
   color: var(--on-accent);
 }
 .thumb .badge.session {
-  left: auto;
-  right: 0.55rem;
+  left: 0.55rem;
+  right: auto;
+  top: 2.05rem;
   background: color-mix(in srgb, var(--accent) 50%, #1a2a3a);
   color: #fff;
 }
