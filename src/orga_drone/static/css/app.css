@@ -2318,6 +2318,37 @@ button.cta, .button.cta {
 .studio-preview-scopes[hidden] {
   display: none !important;
 }
+@media (max-width: 1280px) {
+  .studio-preview-scopes {
+    flex-basis: clamp(11rem, 18vw, 14rem);
+    min-width: 10.5rem;
+    max-width: 14.5rem;
+    padding: 0.28rem 0.32rem 0.36rem;
+  }
+  .studio-preview-scopes .studio-scopes-canvas {
+    max-height: 8.5rem;
+  }
+}
+@media (max-width: 1100px) {
+  .studio-preview-desk {
+    flex-direction: column;
+  }
+  .studio-preview-scopes {
+    flex: 0 0 auto;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    max-height: 11rem;
+  }
+  .studio-preview-scopes .studio-scopes-kinds {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+  .studio-preview-scopes .studio-scopes-kind-btn {
+    width: auto;
+    flex: 1 1 auto;
+  }
+}
 .studio-preview-scopes .studio-scopes-dock {
   margin: 0;
   border: 0;
