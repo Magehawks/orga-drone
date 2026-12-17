@@ -58,13 +58,25 @@ def look_id_from_effect_settings(raw: str | None) -> str:
     if not isinstance(parsed, dict):
         return ""
     nested = parsed.get(LOOK_KEY)
-    if not isinstance(nested, dict):
-        return ""
-    value = nested.get("id")
-    if not isinstance(value, str):
-        return ""
-    key = value.strip().lower()
-    return key if key in _LOOK_VALUES else ""
+    if isinstance(nested, dict):
+        value = nested.get("id")
+        if isinstance(value, str):
+            key = value.strip().lower()
+            if key in _LOOK_VALUES:
+                return key
+    # Managed Color Workspace stores the same Quick Look as creative_preset.
+    grade = parsed.get("grade")
+    if isinstance(grade, dict):
+        extensions = grade.get("extensions")
+        if isinstance(extensions, dict):
+            preset = extensions.get("creative_preset")
+            if isinstance(preset, dict):
+                value = preset.get("id")
+                if isinstance(value, str):
+                    key = value.strip().lower()
+                    if key in _LOOK_VALUES:
+                        return key
+    return ""
 
 
 def dump_look_id(existing: str | None, look_id: str) -> str:

@@ -559,6 +559,8 @@ import {
   let syncToken = 0;
 
   const COLOR_MODE_KEY = "orga-drone.studio.color-mode";
+  const COLOR_MODE_BUTTON_SEL = ".studio-image-mode-btn[data-image-mode]";
+  let runtimeColorMode = "creative";
 
   function normalizeColorMode(raw) {
     const value = String(raw || "").toLowerCase();
@@ -574,24 +576,49 @@ import {
     }
   }
 
-  function syncPreviewScopesDock(mode) {
+  function currentColorMode() {
+    return runtimeColorMode;
+  }
+
+  function colorModeButtons() {
+    return document.querySelectorAll(COLOR_MODE_BUTTON_SEL);
+  }
+
+  function scopesGradeContextOpen() {
+    const imagePanel = document.getElementById("inspector-image-panel");
+    if (!imagePanel || imagePanel.hidden) return false;
+    const clipInspector = document.getElementById("inspector-clip");
+    const collageInspector = document.getElementById("inspector-collage");
+    const parentOpen = Boolean(
+      (clipInspector && !clipInspector.hidden) || (collageInspector && !collageInspector.hidden)
+    );
+    if (!parentOpen) return false;
+    // selectedAdjustableClip is declared later in this IIFE; it is hoisted.
+    if (typeof selectedAdjustableClip === "function") {
+      return Boolean(selectedAdjustableClip());
+    }
+    return true;
+  }
+
+  function syncPreviewScopesDock(mode = currentColorMode()) {
     const next = normalizeColorMode(mode);
-    const root = document.getElementById("studio-root");
-    if (root) root.dataset.imageMode = next;
     const dock = document.getElementById("studio-preview-scopes");
     const scopesSection = document.getElementById("inspector-image-section-scopes");
-    const imagePanel = document.getElementById("inspector-image-panel");
-    const imageOpen = Boolean(imagePanel && !imagePanel.hidden);
-    const showDock = next === "pro" && imageOpen && Boolean(dock);
+    const showDock = next === "pro" && scopesGradeContextOpen() && Boolean(dock);
     if (dock) dock.hidden = !showDock;
     if (scopesSection && showDock) scopesSection.open = true;
+    if (!showDock && typeof syncColorScopesView === "function") {
+      // Drop stale measurements when the dock leaves the grade context.
+      syncColorScopesView();
+    }
   }
 
   function applyColorModePreference(mode, { persist = false } = {}) {
     const next = normalizeColorMode(mode);
+    runtimeColorMode = next;
     const panel = document.getElementById("inspector-image-panel");
     if (panel) panel.dataset.imageMode = next;
-    document.querySelectorAll("[data-image-mode]").forEach((button) => {
+    colorModeButtons().forEach((button) => {
       const active = button.dataset.imageMode === next;
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-pressed", active ? "true" : "false");
@@ -616,7 +643,7 @@ import {
   }
 
   applyColorModePreference(readColorModePreference());
-  document.querySelectorAll("[data-image-mode]").forEach((button) => {
+  colorModeButtons().forEach((button) => {
     button.addEventListener("click", () => {
       applyColorModePreference(button.dataset.imageMode, { persist: true });
     });
@@ -9431,6 +9458,15 @@ import {
       const el = document.getElementById(id);
       if (el) el.hidden = !visible.has(id);
     });
+    // Scopes dock lives beside preview. Image grade UI requires inspector-clip
+    // (collage leaf grading uses also: ["inspector-clip"]).
+    if (!visible.has("inspector-clip")) {
+      const imagePanel = document.getElementById("inspector-image-panel");
+      if (imagePanel) imagePanel.hidden = true;
+    }
+    if (typeof syncPreviewScopesDock === "function") {
+      syncPreviewScopesDock(currentColorMode());
+    }
     if (kind === "inspector-empty") fillEmptyInspector();
   }
 
@@ -9615,7 +9651,7 @@ import {
       const imagePanel = document.getElementById("inspector-image-panel");
       if (imagePanel) imagePanel.hidden = !canImage;
       if (typeof syncPreviewScopesDock === "function") {
-        syncPreviewScopesDock(readColorModePreference());
+        syncPreviewScopesDock(currentColorMode());
       }
       if (canImage) {
         fillImageAdjust(clip);
@@ -11618,6 +11654,11 @@ import {
     hideOverlayLayers();
     hideTitlecard();
     clearLutPreviewStill();
+    const imagePanel = document.getElementById("inspector-image-panel");
+    if (imagePanel) imagePanel.hidden = true;
+    if (typeof syncPreviewScopesDock === "function") {
+      syncPreviewScopesDock(currentColorMode());
+    }
   }
   function openOriginalDraft(row) {
     if (!row || row.dataset.canPlay !== "1") return;
@@ -12181,9 +12222,9 @@ import {
       if (!clip) return;
       showInspector("inspector-collage", { also: ["inspector-clip"] });
       const imagePanel = document.getElementById("inspector-image-panel");
-      if (imagePanel && media) imagePanel.hidden = false;
+      if (imagePanel) imagePanel.hidden = !media;
       if (typeof syncPreviewScopesDock === "function") {
-        syncPreviewScopesDock(readColorModePreference());
+        syncPreviewScopesDock(currentColorMode());
       }
       const grade = media && media.grade && typeof media.grade === "object" ? media.grade : {};
       const image =

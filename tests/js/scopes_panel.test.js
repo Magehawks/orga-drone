@@ -18,8 +18,13 @@ test("template exposes four scope controls and Pro-only hooks", () => {
   assert.match(html, /not a measurement of your media/i);
   const css = fs.readFileSync("src/orga_drone/static/css/app.css", "utf8");
   assert.match(css, /\.studio-preview-scopes/);
+  assert.match(css, /@media \(max-width: 1280px\)/);
+  assert.match(css, /@media \(max-width: 1100px\)[\s\S]*\.studio-preview-desk/);
   const entry = fs.readFileSync("src/orga_drone/static/js/studio.js", "utf8");
   assert.match(entry, /syncPreviewScopesDock/);
+  assert.match(entry, /scopesGradeContextOpen/);
+  assert.match(entry, /currentColorMode/);
+  assert.match(entry, /COLOR_MODE_BUTTON_SEL/);
 });
 
 test("entry mounts scopes without embedding accumulate math", () => {

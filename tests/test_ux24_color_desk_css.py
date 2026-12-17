@@ -21,6 +21,9 @@ def test_pro_scopes_dock_beside_preview() -> None:
     assert STUDIO.count('id="inspector-image-section-scopes"') == 1
     assert "studio-preview-scopes" in CSS
     assert ".studio-preview-desk" in CSS
+    assert "@media (max-width: 1280px)" in CSS
+    assert "@media (max-width: 1100px)" in CSS
+    assert "flex-direction: column" in CSS
     # Scopes live beside the picture, not in the inspector accordion list.
     assert "inspector-image-section-profile" in STUDIO
     profile_at = STUDIO.index('id="inspector-image-section-profile"')

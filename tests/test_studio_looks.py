@@ -40,6 +40,37 @@ def test_look_catalog_covers_named_presets() -> None:
     assert parse_look_payload({"id": ""}) == ""
 
 
+def test_look_id_reads_managed_creative_preset() -> None:
+    import json
+
+    legacy = json.dumps({"look": {"id": "vibrant"}})
+    assert look_id_from_effect_settings(legacy) == "vibrant"
+    managed = json.dumps(
+        {
+            "grade": {
+                "extensions": {
+                    "creative_preset": {
+                        "id": "cinematic",
+                        "source": "quick_look",
+                        "compiled_type": "primaries-v1",
+                    }
+                }
+            }
+        }
+    )
+    assert look_id_from_effect_settings(managed) == "cinematic"
+    # Explicit look id wins over managed preset when both exist.
+    both = json.dumps(
+        {
+            "look": {"id": "cool"},
+            "grade": {"extensions": {"creative_preset": {"id": "vibrant"}}},
+        }
+    )
+    assert look_id_from_effect_settings(both) == "cool"
+    assert look_id_from_effect_settings("{}") == ""
+    assert look_id_from_effect_settings(None) == ""
+
+
 def test_quick_look_replaces_sliders_and_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
