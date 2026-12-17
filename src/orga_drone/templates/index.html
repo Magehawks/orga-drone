@@ -170,6 +170,11 @@
     {{ _('Added %(added)s to Studio (%(skipped)s already there).')|format(added=(flash_added or 0), skipped=(flash_skipped or 0)) }}
   </div>
 {% endif %}
+{% if flash_msg == 'album_bulk_added' %}
+  <div class="flash ok" role="status">
+    {{ _('Added %(added)s to album (%(skipped)s already there).')|format(added=(flash_added or 0), skipped=(flash_skipped or 0)) }}
+  </div>
+{% endif %}
 {% if flash_msg == 'studio_choose_project' %}
   <div class="flash" role="status">
     {{ _('Choose a Studio project for the selected media.') }}
@@ -177,6 +182,14 @@
 {% endif %}
 
 {% if items %}
+<nav class="browse-quick-filters" aria-label="{{ _('Quick filters') }}">
+  <a class="button ghost {% if filters.source=='drone' and filters.kind=='' %}is-active{% endif %}"
+     href="/browse?view={{ view }}&sort={{ filters.sort }}&order={{ filters.order }}&source=drone&page_size={{ filters.page_size }}">{{ _('Drone only') }}</a>
+  <a class="button ghost {% if filters.source=='drone' and filters.kind=='photo' %}is-active{% endif %}"
+     href="/browse?view={{ view }}&sort={{ filters.sort }}&order={{ filters.order }}&source=drone&kind=photo&page_size={{ filters.page_size }}">{{ _('Drone photos') }}</a>
+  <a class="button ghost {% if filters.source=='drone' and filters.kind=='video' %}is-active{% endif %}"
+     href="/browse?view={{ view }}&sort={{ filters.sort }}&order={{ filters.order }}&source=drone&kind=video&page_size={{ filters.page_size }}">{{ _('Drone videos') }}</a>
+</nav>
 <form id="browse-bulk-studio" method="post" action="/studio/add-bulk" class="browse-bulk-bar">
   <input type="hidden" name="return_to" value="/browse?{{ browse_qs }}">
   <input type="hidden" name="project_mode" id="browse-bulk-project-mode" value="">
@@ -187,7 +200,15 @@
   <button type="submit" class="button" id="browse-bulk-submit" disabled>
     {{ _('Edit in Studio') }}
   </button>
+  <button type="button" class="button secondary" id="browse-bulk-album" disabled>
+    {{ _('Add to album') }}
+  </button>
   <span class="browse-bulk-hint muted" id="browse-bulk-count" hidden></span>
+</form>
+<form id="browse-bulk-album-form" method="post" action="/browse/albums/add-bulk" hidden>
+  <input type="hidden" name="return_to" value="/browse?{{ browse_qs }}">
+  <input type="hidden" name="album_id" id="browse-bulk-album-id" value="">
+  <input type="hidden" name="album_title" id="browse-bulk-album-title" value="">
 </form>
 <dialog id="browse-studio-project-dialog" class="browse-studio-project-dialog"
         aria-labelledby="browse-studio-project-title"
@@ -206,6 +227,22 @@
     <p class="muted">{{ _('Open a project to append clips, or seed a collage with the selection.') }}</p>
     <ul id="browse-studio-project-list" class="browse-studio-project-list"></ul>
     <p class="muted" id="browse-studio-project-empty" hidden>{{ _('No Studio projects yet.') }}</p>
+  </form>
+</dialog>
+<dialog id="browse-album-dialog" class="browse-studio-project-dialog"
+        aria-labelledby="browse-album-dialog-title">
+  <form method="dialog" class="browse-studio-project-panel">
+    <h2 id="browse-album-dialog-title">{{ _('Add to album') }}</h2>
+    <p class="muted">{{ _('Keep the selection as an album for a photo book or later Studio work.') }}</p>
+    <label class="browse-studio-project-label" for="browse-album-new-title">{{ _('New album name') }}</label>
+    <input type="text" id="browse-album-new-title" maxlength="120" value="">
+    <div class="browse-studio-project-actions">
+      <button type="button" class="button" id="browse-album-new">{{ _('New album') }}</button>
+      <button type="button" class="button secondary" id="browse-album-cancel">{{ _('Cancel') }}</button>
+    </div>
+    <h3>{{ _('Existing album') }}</h3>
+    <ul id="browse-album-list" class="browse-studio-project-list"></ul>
+    <p class="muted" id="browse-album-empty" hidden>{{ _('No albums yet.') }}</p>
   </form>
 </dialog>
 {% endif %}

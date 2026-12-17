@@ -54,7 +54,10 @@
 
   const bulkForm = document.getElementById("browse-bulk-studio");
   const bulkSubmit = document.getElementById("browse-bulk-submit");
+  const bulkAlbumBtn = document.getElementById("browse-bulk-album");
+  const bulkAlbumForm = document.getElementById("browse-bulk-album-form");
   const bulkCount = document.getElementById("browse-bulk-count");
+  const browseMain = document.querySelector(".browse-main");
   const projectDialog = document.getElementById("browse-studio-project-dialog");
   const projectList = document.getElementById("browse-studio-project-list");
   const projectEmpty = document.getElementById("browse-studio-project-empty");
@@ -64,14 +67,24 @@
   const openStudioInput = document.getElementById("browse-bulk-open-studio");
   const seedInput = document.getElementById("browse-bulk-seed");
   const newTitleInput = document.getElementById("browse-studio-new-title");
+  const albumDialog = document.getElementById("browse-album-dialog");
+  const albumList = document.getElementById("browse-album-list");
+  const albumEmpty = document.getElementById("browse-album-empty");
+  const albumIdInput = document.getElementById("browse-bulk-album-id");
+  const albumTitleInput = document.getElementById("browse-bulk-album-title");
+  const albumNewTitleInput = document.getElementById("browse-album-new-title");
   if (bulkForm && bulkSubmit) {
     let chooserReady = false;
-    const syncBulk = () => {
-      const selected = document.querySelectorAll(
+    const selectedBoxes = () =>
+      document.querySelectorAll(
         'input.browse-select-input[name="media_ids"][form="browse-bulk-studio"]:checked:not(:disabled)'
       );
+    const syncBulk = () => {
+      const selected = selectedBoxes();
       const n = selected.length;
       bulkSubmit.disabled = n === 0;
+      if (bulkAlbumBtn) bulkAlbumBtn.disabled = n === 0;
+      if (browseMain) browseMain.classList.toggle("has-selection", n > 0);
       if (bulkCount) {
         if (n > 0) {
           bulkCount.hidden = false;
@@ -81,6 +94,17 @@
           bulkCount.textContent = "";
         }
       }
+    };
+    const copySelectionInto = (form) => {
+      if (!form) return;
+      form.querySelectorAll('input[name="media_ids"]').forEach((el) => el.remove());
+      selectedBoxes().forEach((box) => {
+        const hidden = document.createElement("input");
+        hidden.type = "hidden";
+        hidden.name = "media_ids";
+        hidden.value = box.value;
+        form.appendChild(hidden);
+      });
     };
     const resetChooserFields = () => {
       if (projectMode) projectMode.value = "";
@@ -195,15 +219,81 @@
     projectDialog?.addEventListener("cancel", () => {
       resetChooserFields();
     });
+
+    const submitAlbum = ({ albumId, albumTitle }) => {
+      if (!bulkAlbumForm) return;
+      if (albumIdInput) albumIdInput.value = albumId ? String(albumId) : "";
+      if (albumTitleInput) albumTitleInput.value = albumTitle ? String(albumTitle) : "";
+      copySelectionInto(bulkAlbumForm);
+      if (typeof albumDialog?.close === "function") albumDialog.close();
+      bulkAlbumForm.requestSubmit();
+    };
+    const renderAlbums = (albums) => {
+      if (!albumList) return;
+      albumList.replaceChildren();
+      const rows = Array.isArray(albums) ? albums : [];
+      if (albumEmpty) albumEmpty.hidden = rows.length > 0;
+      for (const row of rows) {
+        const li = document.createElement("li");
+        li.className = "browse-studio-project-row";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "button secondary browse-album-pick";
+        btn.textContent = row.title || `Album ${row.id}`;
+        btn.dataset.albumId = String(row.id);
+        btn.addEventListener("click", () => {
+          submitAlbum({ albumId: row.id, albumTitle: "" });
+        });
+        li.appendChild(btn);
+        albumList.appendChild(li);
+      }
+    };
+    const openAlbumChooser = async () => {
+      if (!albumDialog || typeof albumDialog.showModal !== "function") {
+        return false;
+      }
+      try {
+        const res = await fetch("/api/albums", {
+          headers: { Accept: "application/json" },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          renderAlbums(data.albums || []);
+        } else {
+          renderAlbums([]);
+        }
+      } catch {
+        renderAlbums([]);
+      }
+      albumDialog.showModal();
+      return true;
+    };
+    bulkAlbumBtn?.addEventListener("click", () => {
+      if (selectedBoxes().length === 0) {
+        syncBulk();
+        return;
+      }
+      void openAlbumChooser();
+    });
+    document.getElementById("browse-album-new")?.addEventListener("click", () => {
+      const title = (albumNewTitleInput && albumNewTitleInput.value.trim()) || "";
+      if (!title) {
+        albumNewTitleInput?.focus();
+        return;
+      }
+      submitAlbum({ albumId: "", albumTitle: title });
+    });
+    document.getElementById("browse-album-cancel")?.addEventListener("click", () => {
+      if (typeof albumDialog?.close === "function") albumDialog.close();
+    });
+
     syncBulk();
     // After a missing/invalid project redirect, selection is restored via
     // checked checkboxes; reopen the chooser so the user can retry.
     try {
       const params = new URLSearchParams(window.location.search);
       if (params.get("msg") === "studio_choose_project") {
-        const n = document.querySelectorAll(
-          'input.browse-select-input[name="media_ids"][form="browse-bulk-studio"]:checked:not(:disabled)'
-        ).length;
+        const n = selectedBoxes().length;
         if (n > 0) {
           void openChooser();
         }

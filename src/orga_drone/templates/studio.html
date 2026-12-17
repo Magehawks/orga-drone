@@ -712,7 +712,7 @@
           <button type="button" class="studio-transport-btn" id="studio-timeline-fit"
                   data-timeline-zoom="fit"
                   title="{{ _('Fit to story') }}" aria-label="{{ _('Fit to story') }}"
-                  {% if not items %}disabled{% endif %}>{{ _('Fit to story') }}</button>
+                  {% if not items %}disabled{% endif %}>{{ _('Fit') }}</button>
           <button type="button" class="studio-transport-btn" id="studio-timeline-zoom-out"
                   data-timeline-zoom="out"
                   title="{{ _('Zoom out') }}" aria-label="{{ _('Zoom out') }}"
@@ -731,7 +731,7 @@
                   {% if not items %}disabled{% endif %}>{{ _('1 s') }}</button>
           <button type="button" class="studio-transport-btn" id="studio-tracks-compact"
                   aria-pressed="false"
-                  title="{{ _('Compact tracks') }}" aria-label="{{ _('Compact tracks') }}">{{ _('Compact tracks') }}</button>
+                  title="{{ _('Compact tracks') }}" aria-label="{{ _('Compact tracks') }}">{{ _('Compact') }}</button>
           <button type="button" class="studio-transport-btn studio-icon-button" id="studio-music-add"
                   title="{{ _('Add soundtrack') }}" aria-label="{{ _('Add soundtrack') }}">
             {{ lucide('plus') }}
@@ -1114,6 +1114,7 @@
              data-grade-neutral="{{ _('No color changes yet')|e }}"
              data-grade-look="{{ _('Look: {name}')|e }}"
              data-grade-sliders="{{ _('Manual sliders')|e }}"
+             data-grade-managed="{{ _('Managed color on')|e }}"
              data-grade-conversion="{{ _('Camera conversion on')|e }}"
              data-grade-creative-lut="{{ _('Creative LUT on')|e }}"
              data-grade-hsl="{{ _('HSL active')|e }}"

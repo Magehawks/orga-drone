@@ -283,6 +283,38 @@ def format_place(place: dict[str, Any] | None) -> str:
     return ", ".join(parts)
 
 
+def suggest_studio_project_title(
+    db: Database,
+    media_ids: list[int],
+    *,
+    fallback: str = "Your story",
+) -> str:
+    """Build a short project title from the first selected media's place/date."""
+    for media_id in media_ids:
+        item = db.get_media(media_id)
+        if item is None:
+            continue
+        place_name = ""
+        place = getattr(item, "place", None)
+        if isinstance(place, dict):
+            place_name = (place.get("city") or place.get("region") or "").strip()
+        date_part = ""
+        recorded = getattr(item, "recorded_at", None) or ""
+        if isinstance(recorded, str) and len(recorded) >= 10:
+            date_part = recorded[:10]
+        if place_name and date_part:
+            return f"{place_name} {date_part}"[:120]
+        if place_name:
+            return place_name[:120]
+        if date_part:
+            return date_part
+        filename = (getattr(item, "filename", None) or "").strip()
+        if filename:
+            stem = Path(filename).stem
+            return stem[:120] if stem else fallback
+    return fallback
+
+
 # Cap DOM size in Browse (WebView2 keeps decoded thumbs for every card).
 BROWSE_PAGE_SIZE = 50
 BROWSE_PAGE_SIZES = (50, 100, 200)
@@ -861,9 +893,18 @@ def create_app() -> FastAPI:
     @app.get("/", response_class=HTMLResponse)
     async def dashboard(request: Request) -> HTMLResponse:
         """Home — entry actions and a mid-res hero from local JPEG caches."""
-        recent = db.list_media(sort="recorded_at", order="desc", limit=8)
+        # Prefer drone captures on Home so phone backups do not bury flights (#UX24).
+        drone_recent = db.list_media(
+            sort="recorded_at", order="desc", source="drone", limit=8
+        )
+        if len(drone_recent) >= 4:
+            recent = drone_recent
+        else:
+            recent = db.list_media(sort="recorded_at", order="desc", limit=8)
         favorites = db.list_media(sort="recorded_at", order="desc", favorite=True, limit=8)
-        hero_pool = db.list_media(sort="recorded_at", order="desc", limit=24)
+        hero_pool = db.list_media(
+            sort="recorded_at", order="desc", source="drone", limit=24
+        ) or db.list_media(sort="recorded_at", order="desc", limit=24)
         hero_media_id = pick_home_media_id(
             hero_pool,
             settings.data_dir,
@@ -6014,7 +6055,12 @@ def create_app() -> FastAPI:
         }
         target = None
         if mode == "new":
-            title = str(form.get("project_title") or "").strip() or "Your story"
+            title = str(form.get("project_title") or "").strip()
+            default_title = get_translator(lang_from_request(request))("Your story")
+            if not title or title == "Your story" or title == default_title:
+                title = suggest_studio_project_title(
+                    db, media_ids, fallback=default_title
+                )
             target = create_project(db, title, open_created=True)
         elif mode == "existing":
             raw_pid = form.get("project_id")
@@ -6412,6 +6458,8 @@ def create_app() -> FastAPI:
         request: Request,
         album_id: int,
         msg: str | None = None,
+        added: int = 0,
+        skipped: int = 0,
     ) -> HTMLResponse:
         album = db.get_album(album_id)
         if album is None:
@@ -6422,6 +6470,8 @@ def create_app() -> FastAPI:
             album=album,
             items=db.list_album_items(album_id),
             flash_msg=msg,
+            flash_added=added,
+            flash_skipped=skipped,
             nav_active="albums",
         )
 
@@ -6456,6 +6506,73 @@ def create_app() -> FastAPI:
         db.remove_album_item(album_id, item_id)
         return RedirectResponse(
             url=f"/albums/{album_id}?msg=album_removed",
+            status_code=303,
+        )
+
+    @app.get("/api/albums")
+    async def api_albums() -> JSONResponse:
+        albums = [
+            {"id": album.id, "title": album.title}
+            for album in db.list_albums()
+        ]
+        return JSONResponse({"albums": albums})
+
+    @app.post("/browse/albums/add-bulk")
+    async def browse_albums_add_bulk(request: Request) -> RedirectResponse:
+        """Add selected Browse media IDs to an album (create optional)."""
+        form = await request.form()
+        return_to = str(form.get("return_to") or "browse")
+        base = studio_bulk_return_url(return_to)
+        raw_ids = form.getlist("media_ids")
+        media_ids: list[int] = []
+        for raw in raw_ids:
+            try:
+                mid = int(str(raw))
+            except (TypeError, ValueError):
+                continue
+            if mid > 0:
+                media_ids.append(mid)
+        media_ids = media_ids[: max(BROWSE_PAGE_SIZES)]
+        if not media_ids:
+            return RedirectResponse(url=base, status_code=303)
+
+        raw_album = str(form.get("album_id") or "").strip()
+        new_title = str(form.get("album_title") or "").strip()
+        target_id: int | None = None
+        if raw_album:
+            try:
+                target_id = int(raw_album)
+            except ValueError:
+                target_id = None
+            if target_id is None or db.get_album(target_id) is None:
+                return RedirectResponse(
+                    url=append_query_params(base, msg="album_missing"),
+                    status_code=303,
+                )
+        else:
+            try:
+                target_id = db.create_album(new_title or "Album").id
+            except ValueError:
+                return RedirectResponse(
+                    url=append_query_params(base, msg="album_invalid"),
+                    status_code=303,
+                )
+        assert target_id is not None
+        added_n = 0
+        skipped_n = 0
+        for media_id in media_ids:
+            result = db.add_media_to_album(target_id, media_id)
+            if result == "added":
+                added_n += 1
+            else:
+                skipped_n += 1
+        return RedirectResponse(
+            url=append_query_params(
+                f"/albums/{target_id}",
+                msg="album_bulk_added",
+                added=added_n,
+                skipped=skipped_n,
+            ),
             status_code=303,
         )
 

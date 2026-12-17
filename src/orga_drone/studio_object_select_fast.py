@@ -169,7 +169,9 @@ def propose_mask_fast(
     if not np.any(keep):
         areas = _stats[1:, cv2.CC_STAT_AREA]
         keep[1 + int(np.argmax(areas))] = True
-    mask = keep[labels].astype(np.uint8) * 255
+    # Cast labels for MyPy: OpenCV stubs type the component map as Mat | ndarray.
+    label_map = np.asarray(labels, dtype=np.int32)
+    mask = keep[label_map].astype(np.uint8) * 255
     coverage = float(np.count_nonzero(mask)) / float(width * height)
     return mask, coverage
 

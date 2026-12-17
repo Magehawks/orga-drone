@@ -19,6 +19,10 @@
     <div class="flash ok" role="status">{{ _('Album renamed.') }}</div>
   {% elif flash_msg == 'album_removed' %}
     <div class="flash ok" role="status">{{ _('Removed from album.') }}</div>
+  {% elif flash_msg == 'album_bulk_added' %}
+    <div class="flash ok" role="status">
+      {{ _('Added %(added)s to album (%(skipped)s already there).')|format(added=(flash_added or 0), skipped=(flash_skipped or 0)) }}
+    </div>
   {% elif flash_msg == 'album_invalid' %}
     <div class="flash err" role="alert">{{ _('Enter an album name.') }}</div>
   {% endif %}

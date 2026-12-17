@@ -72,6 +72,7 @@ export function runLatestQueuedRequest({ store, key, token, queue, execute }) {
  *   tonal?: string,
  *   detail?: string,
  *   bw?: string,
+ *   managed?: string,
  * }} labels
  */
 export function buildColorGradeSummaryParts(state, labels = {}) {
@@ -86,6 +87,7 @@ export function buildColorGradeSummaryParts(state, labels = {}) {
   } else if (state.basicActive) {
     parts.push(labels.sliders || "Manual sliders");
   }
+  if (state.managedActive) parts.push(labels.managed || "Managed color on");
   if (state.conversionOn) parts.push(labels.conversion || "Camera conversion on");
   if (state.creativeLutOn) parts.push(labels.creativeLut || "Creative LUT on");
   if (state.hslActive) parts.push(labels.hsl || "HSL active");

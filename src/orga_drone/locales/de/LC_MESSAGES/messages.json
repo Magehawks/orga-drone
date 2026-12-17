@@ -1368,5 +1368,16 @@
   "Select object: click the subject; Shift+click adds a seed": "Objekt auswählen: Motiv anklicken; Umschalt+Klick fügt einen Saatpunkt hinzu",
   "Still proposing… {s}s": "Vorschlag läuft noch… {s}s",
   "Shift+click adds a seed · Esc finishes": "Umschalt+Klick fügt einen Saatpunkt hinzu · Esc beendet",
-  "Object selection ready — refine on canvas": "Objektauswahl bereit — auf der Fläche verfeinern"
+  "Object selection ready — refine on canvas": "Objektauswahl bereit — auf der Fläche verfeinern",
+  "Compact": "Kompakt",
+  "Managed color on": "Gesteuerte Farbe an",
+  "Quick filters": "Schnellfilter",
+  "Drone only": "Nur Drohne",
+  "Drone photos": "Drohnenfotos",
+  "Drone videos": "Drohnenvideos",
+  "New album name": "Neuer Albumname",
+  "New album": "Neues Album",
+  "Existing album": "Bestehendes Album",
+  "Keep the selection as an album for a photo book or later Studio work.": "Auswahl als Album für ein Fotobuch oder späteres Studio behalten.",
+  "Added %(added)s to album (%(skipped)s already there).": "%(added)s zum Album hinzugefügt (%(skipped)s waren schon enthalten)."
 }

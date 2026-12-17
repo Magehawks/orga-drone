@@ -583,6 +583,15 @@ import {
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-pressed", active ? "true" : "false");
     });
+    // Progressive disclosure: Creative shows Looks first; Pro reveals Managed.
+    const lookSection = document.getElementById("inspector-image-section-basic");
+    const managedSection = document.getElementById("inspector-managed-color");
+    if (lookSection && next === "creative") {
+      lookSection.open = true;
+    }
+    if (managedSection && next === "pro") {
+      managedSection.open = true;
+    }
     if (persist) {
       try {
         window.localStorage.setItem(COLOR_MODE_KEY, next);
@@ -4454,6 +4463,18 @@ import {
     const look = readColorLook(clip);
     const detail = readDetail(clip);
     const ramp = readSaturationRamp(clip);
+    const managed = typeof managedGradeForClip === "function" ? managedGradeForClip(clip) : null;
+    const managedActive =
+      managed &&
+      managed.evaluator === "managed-sdr-v1" &&
+      Number(managed.revision || 0) > 0;
+    const managedLutOn = Boolean(
+      managedActive &&
+        managed.grade &&
+        managed.grade.extensions &&
+        (managed.grade.extensions.creative_lut ||
+          (managed.grade.extensions.lut && managed.grade.extensions.lut.asset_name))
+    );
     const parts = buildColorGradeSummaryParts(
       {
         lookId,
@@ -4465,12 +4486,13 @@ import {
           blacks: 0,
         }),
         conversionOn: Boolean(look.conversion_lut && look.conversion_confirmed),
-        creativeLutOn: Boolean(look.creative_lut),
+        creativeLutOn: Boolean(look.creative_lut) || managedLutOn,
         hslActive: !hslIsNeutral(readHsl(clip)),
         wheelsActive: !colorWheelsIsNeutral(readColorWheels(clip)),
         tonalActive: Boolean(adjust.highlights || adjust.shadows || adjust.blacks),
         detailActive: Boolean(detail && (detail.sharpen || detail.denoise)),
         bwActive: Boolean(ramp && ramp.enabled),
+        managedActive,
       },
       {
         look: panel.dataset.gradeLook,
@@ -4482,6 +4504,7 @@ import {
         tonal: panel.dataset.gradeTonal,
         detail: panel.dataset.gradeDetail,
         bw: panel.dataset.gradeBw,
+        managed: panel.dataset.gradeManaged || "Managed color on",
       }
     );
     summary.textContent = formatColorGradeSummary(
