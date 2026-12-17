@@ -583,14 +583,16 @@ import {
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-pressed", active ? "true" : "false");
     });
-    // Progressive disclosure: Creative shows Looks first; Pro reveals Managed.
+    // Progressive disclosure: Creative shows Looks first; Pro opens Managed + Scopes.
     const lookSection = document.getElementById("inspector-image-section-basic");
     const managedSection = document.getElementById("inspector-managed-color");
+    const scopesSection = document.getElementById("inspector-image-section-scopes");
     if (lookSection && next === "creative") {
       lookSection.open = true;
     }
-    if (managedSection && next === "pro") {
-      managedSection.open = true;
+    if (next === "pro") {
+      if (managedSection) managedSection.open = true;
+      if (scopesSection) scopesSection.open = true;
     }
     if (persist) {
       try {

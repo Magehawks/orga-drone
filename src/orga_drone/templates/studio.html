@@ -1128,17 +1128,17 @@
                     title="{{ _('Looks and basic sliders. Same saved grade as Pro.') }}">{{ _('Creative') }}</button>
             <button type="button" class="studio-image-mode-btn" data-image-mode="pro"
                     aria-pressed="false"
-                    title="{{ _('HSL, wheels, and fine-tune. Same saved grade as Creative.') }}">{{ _('Pro') }}</button>
+                    title="{{ _('Managed color, scopes, HSL, and wheels. Same saved grade as Creative.') }}">{{ _('Pro') }}</button>
           </div>
-          <p class="hint studio-color-mode-help" id="studio-color-mode-help">{{ _('Creative and Pro edit the same grade. Switching modes never changes the picture.') }}</p>
+          <p class="hint studio-color-mode-help" id="studio-color-mode-help">{{ _('Creative keeps Looks simple. Pro opens scopes and managed tools. Both edit the same grade.') }}</p>
           <p class="studio-color-grade-summary" id="studio-color-grade-summary" role="status" aria-live="polite"></p>
           <details id="inspector-managed-color" class="studio-image-section" data-managed-color-panel
                    data-msg-convert-confirm="{{ _('Convert to managed Color Workspace? Appearance can change. This cannot keep exact legacy math.') }}"
-                   data-msg-managed-status="{{ _('managed-sdr · rev {rev} · preview/export bake') }}"
-                   data-msg-wrapped-status="{{ _('legacy wrapper · rev {rev} · Look & color locked') }}"
-                   data-msg-legacy-status="{{ _('legacy color') }}">
+                   data-msg-managed-status="{{ _('Look saved · step {rev} · same in preview and export') }}"
+                   data-msg-wrapped-status="{{ _('Classic look wrapped · step {rev} · Look & color locked') }}"
+                   data-msg-legacy-status="{{ _('Classic look & color') }}">
             <summary>{{ _('Managed Color Workspace') }}</summary>
-            <p class="hint">{{ _('Managed SDR uses one serial grade for Creative and Pro. Convert only when you accept that appearance can change.') }}</p>
+            <p class="hint">{{ _('One shared grade for Creative and Pro. Convert only when you accept that appearance can change.') }}</p>
             <p class="meta-line" data-managed-color-status role="status" aria-live="polite"></p>
             <div class="studio-inspector-actions">
               <button type="button" class="button ghost" data-managed-color-wrap>{{ _('Wrap legacy grade') }}</button>
