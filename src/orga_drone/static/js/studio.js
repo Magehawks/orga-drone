@@ -9614,7 +9614,9 @@ import {
       const canImage = isPhoto || isVideo;
       const imagePanel = document.getElementById("inspector-image-panel");
       if (imagePanel) imagePanel.hidden = !canImage;
-      syncPreviewScopesDock(readColorModePreference());
+      if (typeof syncPreviewScopesDock === "function") {
+        syncPreviewScopesDock(readColorModePreference());
+      }
       if (canImage) {
         fillImageAdjust(clip);
         fillImageInspectorSections(clip, isVideo);
@@ -12180,7 +12182,9 @@ import {
       showInspector("inspector-collage", { also: ["inspector-clip"] });
       const imagePanel = document.getElementById("inspector-image-panel");
       if (imagePanel && media) imagePanel.hidden = false;
-      syncPreviewScopesDock(readColorModePreference());
+      if (typeof syncPreviewScopesDock === "function") {
+        syncPreviewScopesDock(readColorModePreference());
+      }
       const grade = media && media.grade && typeof media.grade === "object" ? media.grade : {};
       const image =
         grade.image && typeof grade.image === "object" ? grade.image : neutralImageAdjust();
