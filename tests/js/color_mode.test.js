@@ -94,5 +94,7 @@ test("creative mode CSS hides pro-only color sections", () => {
   assert.match(css, /\[data-image-mode="creative"\] #inspector-image-section-hsl/);
   assert.match(css, /\[data-image-mode="creative"\] #inspector-image-section-color-wheels/);
   assert.match(css, /\[data-image-mode="creative"\] #inspector-image-section-advanced/);
-  assert.match(css, /\[data-image-mode="creative"\] #inspector-image-section-scopes/);
+  // Scopes dock beside the preview (Pro-only); not an inspector accordion section.
+  assert.match(css, /\.studio-preview-scopes/);
+  assert.doesNotMatch(css, /\[data-image-mode="creative"\] #inspector-image-section-scopes/);
 });
