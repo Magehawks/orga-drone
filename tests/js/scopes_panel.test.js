@@ -20,11 +20,21 @@ test("template exposes four scope controls and Pro-only hooks", () => {
   assert.match(css, /\.studio-preview-scopes/);
   assert.match(css, /@media \(max-width: 1280px\)/);
   assert.match(css, /@media \(max-width: 1100px\)[\s\S]*\.studio-preview-desk/);
+  const kindsBase = css.indexOf(".studio-preview-scopes .studio-scopes-kinds");
+  const kindsRow = css.indexOf(
+    ".studio-preview-scopes .studio-scopes-kinds {\n    flex-direction: row;"
+  );
+  assert.ok(kindsBase >= 0 && kindsRow > kindsBase);
+  assert.match(css, /aspect-ratio:\s*16\s*\/\s*9/);
   const entry = fs.readFileSync("src/orga_drone/static/js/studio.js", "utf8");
   assert.match(entry, /syncPreviewScopesDock/);
   assert.match(entry, /scopesGradeContextOpen/);
   assert.match(entry, /currentColorMode/);
   assert.match(entry, /COLOR_MODE_BUTTON_SEL/);
+  assert.match(
+    entry,
+    /managed\?\.evaluator === "managed-sdr-v1"[\s\S]*clip\.dataset\.quickLook = managedPreset/
+  );
 });
 
 test("entry mounts scopes without embedding accumulate math", () => {

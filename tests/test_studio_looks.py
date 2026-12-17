@@ -48,25 +48,42 @@ def test_look_id_reads_managed_creative_preset() -> None:
     managed = json.dumps(
         {
             "grade": {
+                "evaluator": "managed-sdr-v1",
                 "extensions": {
                     "creative_preset": {
                         "id": "cinematic",
                         "source": "quick_look",
                         "compiled_type": "primaries-v1",
                     }
-                }
+                },
             }
         }
     )
     assert look_id_from_effect_settings(managed) == "cinematic"
-    # Explicit look id wins over managed preset when both exist.
+    # Managed evaluator wins over a leftover classic look after conversion.
     both = json.dumps(
         {
             "look": {"id": "cool"},
-            "grade": {"extensions": {"creative_preset": {"id": "vibrant"}}},
+            "grade": {
+                "evaluator": "managed-sdr-v1",
+                "extensions": {"creative_preset": {"id": "vibrant"}},
+            },
         }
     )
-    assert look_id_from_effect_settings(both) == "cool"
+    assert look_id_from_effect_settings(both) == "vibrant"
+    # Cleared managed preset must not revive the leftover classic look.
+    cleared = json.dumps(
+        {
+            "look": {"id": "cool"},
+            "grade": {"evaluator": "managed-sdr-v1", "extensions": {}},
+        }
+    )
+    assert look_id_from_effect_settings(cleared) == ""
+    # Transitional docs without evaluator still accept creative_preset.
+    transitional = json.dumps(
+        {"grade": {"extensions": {"creative_preset": {"id": "golden_hour"}}}}
+    )
+    assert look_id_from_effect_settings(transitional) == "golden_hour"
     assert look_id_from_effect_settings("{}") == ""
     assert look_id_from_effect_settings(None) == ""
 
