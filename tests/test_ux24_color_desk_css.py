@@ -15,17 +15,28 @@ def test_preview_first_min_heights() -> None:
     assert "--studio-story-height: 14rem" in CSS
 
 
-def test_pro_scopes_and_compact_wheels() -> None:
-    assert (
-        '.studio-image-panel[data-image-mode="pro"] #inspector-image-section-scopes'
-        in CSS
-    )
-    assert (
-        ".studio-image-panel[data-image-mode=\"pro\"] .studio-color-wheel" in CSS
-        or ".studio-image-panel[data-image-mode='pro'] .studio-color-wheel" in CSS
-        or 'data-image-mode="pro"] .studio-color-wheel' in CSS
-    )
+def test_pro_scopes_dock_beside_preview() -> None:
+    assert 'id="studio-preview-scopes"' in STUDIO
+    assert "studio-preview-desk" in STUDIO
+    assert STUDIO.count('id="inspector-image-section-scopes"') == 1
+    assert "studio-preview-scopes" in CSS
+    assert ".studio-preview-desk" in CSS
+    # Scopes live beside the picture, not in the inspector accordion list.
+    assert "inspector-image-section-profile" in STUDIO
+    profile_at = STUDIO.index('id="inspector-image-section-profile"')
+    scopes_at = STUDIO.index('id="inspector-image-section-scopes"')
+    assert scopes_at < profile_at
+
+
+def test_pro_compact_wheels() -> None:
+    assert 'data-image-mode="pro"] .studio-color-wheel' in CSS
     assert "max-width: 5.5rem" in CSS
+
+
+def test_atmosphere_look_chips() -> None:
+    assert 'data-quick-look-chip="golden_hour"' in CSS
+    assert ".studio-clip[data-quick-look]" in CSS
+    assert "aspect-ratio: 4 / 3" in CSS
 
 
 def test_friendly_pro_copy_in_studio_template() -> None:

@@ -9,13 +9,17 @@ import {
 test("template exposes four scope controls and Pro-only hooks", () => {
   const html = fs.readFileSync("src/orga_drone/templates/studio.html", "utf8");
   assert.match(html, /id="inspector-image-section-scopes"/);
+  assert.match(html, /id="studio-preview-scopes"/);
+  assert.match(html, /studio-preview-desk/);
   for (const kind of SCOPE_KINDS) {
     assert.match(html, new RegExp(`data-scope-kind="${kind}"`));
   }
   assert.match(html, /Show test pattern/);
   assert.match(html, /not a measurement of your media/i);
   const css = fs.readFileSync("src/orga_drone/static/css/app.css", "utf8");
-  assert.match(css, /creative"] #inspector-image-section-scopes/);
+  assert.match(css, /\.studio-preview-scopes/);
+  const entry = fs.readFileSync("src/orga_drone/static/js/studio.js", "utf8");
+  assert.match(entry, /syncPreviewScopesDock/);
 });
 
 test("entry mounts scopes without embedding accumulate math", () => {

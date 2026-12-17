@@ -574,6 +574,19 @@ import {
     }
   }
 
+  function syncPreviewScopesDock(mode) {
+    const next = normalizeColorMode(mode);
+    const root = document.getElementById("studio-root");
+    if (root) root.dataset.imageMode = next;
+    const dock = document.getElementById("studio-preview-scopes");
+    const scopesSection = document.getElementById("inspector-image-section-scopes");
+    const imagePanel = document.getElementById("inspector-image-panel");
+    const imageOpen = Boolean(imagePanel && !imagePanel.hidden);
+    const showDock = next === "pro" && imageOpen && Boolean(dock);
+    if (dock) dock.hidden = !showDock;
+    if (scopesSection && showDock) scopesSection.open = true;
+  }
+
   function applyColorModePreference(mode, { persist = false } = {}) {
     const next = normalizeColorMode(mode);
     const panel = document.getElementById("inspector-image-panel");
@@ -583,17 +596,16 @@ import {
       button.classList.toggle("is-active", active);
       button.setAttribute("aria-pressed", active ? "true" : "false");
     });
-    // Progressive disclosure: Creative shows Looks first; Pro opens Managed + Scopes.
+    // Progressive disclosure: Creative shows Looks first; Pro opens Managed + side scopes.
     const lookSection = document.getElementById("inspector-image-section-basic");
     const managedSection = document.getElementById("inspector-managed-color");
-    const scopesSection = document.getElementById("inspector-image-section-scopes");
     if (lookSection && next === "creative") {
       lookSection.open = true;
     }
-    if (next === "pro") {
-      if (managedSection) managedSection.open = true;
-      if (scopesSection) scopesSection.open = true;
+    if (managedSection && next === "pro") {
+      managedSection.open = true;
     }
+    syncPreviewScopesDock(next);
     if (persist) {
       try {
         window.localStorage.setItem(COLOR_MODE_KEY, next);
@@ -9602,6 +9614,7 @@ import {
       const canImage = isPhoto || isVideo;
       const imagePanel = document.getElementById("inspector-image-panel");
       if (imagePanel) imagePanel.hidden = !canImage;
+      syncPreviewScopesDock(readColorModePreference());
       if (canImage) {
         fillImageAdjust(clip);
         fillImageInspectorSections(clip, isVideo);
@@ -12167,6 +12180,7 @@ import {
       showInspector("inspector-collage", { also: ["inspector-clip"] });
       const imagePanel = document.getElementById("inspector-image-panel");
       if (imagePanel && media) imagePanel.hidden = false;
+      syncPreviewScopesDock(readColorModePreference());
       const grade = media && media.grade && typeof media.grade === "object" ? media.grade : {};
       const image =
         grade.image && typeof grade.image === "object" ? grade.image : neutralImageAdjust();

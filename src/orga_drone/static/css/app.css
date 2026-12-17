@@ -1864,15 +1864,11 @@ button.cta, .button.cta {
   padding: 0.35rem 0.45rem 0.55rem;
   min-height: min(64vh, 36rem);
 }
-/* Pro photo desk: scopes sit early so the grade is judged next to the picture. */
-.studio-creator.is-photo-context .studio-image-panel[data-image-mode="pro"] #inspector-image-section-scopes {
+.studio-creator.is-photo-context .studio-image-panel[data-image-mode="pro"] #inspector-managed-color {
   order: 2;
 }
-.studio-creator.is-photo-context .studio-image-panel[data-image-mode="pro"] #inspector-managed-color {
-  order: 3;
-}
 .studio-creator.is-photo-context .studio-image-panel[data-image-mode="pro"] #inspector-image-section-color-wheels {
-  order: 4;
+  order: 3;
 }
 
 .studio-photo-still-export {
@@ -2210,7 +2206,7 @@ button.cta, .button.cta {
 .studio-browser-pick.is-static { cursor: default; }
 .studio-browser-thumb {
   position: relative;
-  aspect-ratio: 1;
+  aspect-ratio: 4 / 3;
   border-radius: 4px;
   overflow: hidden;
   background: var(--surface-deep);
@@ -2283,12 +2279,79 @@ button.cta, .button.cta {
 .studio-preview {
   flex: 1 1 auto;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
   min-height: min(48vh, 26rem);
   padding: 0.2rem 0.35rem;
-  container-type: size;
   overflow: hidden;
+}
+.studio-preview-desk {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: stretch;
+  gap: 0.55rem;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+}
+.studio-preview-main {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  container-type: size;
+}
+.studio-preview-scopes {
+  flex: 0 0 clamp(12.5rem, 22vw, 16.5rem);
+  display: flex;
+  flex-direction: column;
+  min-width: 12rem;
+  max-width: 17rem;
+  padding: 0.35rem 0.4rem 0.45rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--panel) 92%, var(--surface-deep));
+  overflow: auto;
+}
+.studio-preview-scopes[hidden] {
+  display: none !important;
+}
+.studio-preview-scopes .studio-scopes-dock {
+  margin: 0;
+  border: 0;
+  background: transparent;
+}
+.studio-preview-scopes .studio-scopes-dock > summary {
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: default;
+  list-style: none;
+}
+.studio-preview-scopes .studio-scopes-dock > summary::-webkit-details-marker {
+  display: none;
+}
+.studio-preview-scopes .studio-scopes-kinds {
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.studio-preview-scopes .studio-scopes-kind-btn {
+  width: 100%;
+  text-align: left;
+  font-size: 0.78rem;
+  padding: 0.28rem 0.45rem;
+}
+.studio-preview-scopes .studio-scopes-canvas {
+  width: 100%;
+  max-width: none;
+}
+.studio-preview-scopes .studio-inspector-field {
+  font-size: 0.75rem;
+}
+.studio-preview-scopes .hint {
+  font-size: 0.72rem;
+  line-height: 1.3;
 }
 .studio-preview-frame {
   position: relative;
@@ -2527,6 +2590,48 @@ video.studio-preview-media.studio-preview-layer-b {
   color: var(--text);
   font-weight: 600;
 }
+/* Atmosphere: each Look chip carries a tiny color cue (not a second grade engine). */
+.studio-quick-look-chip[data-quick-look-chip="natural"] {
+  background: linear-gradient(135deg, rgb(120 150 110 / 18%), transparent 70%);
+}
+.studio-quick-look-chip[data-quick-look-chip="cinematic"] {
+  background: linear-gradient(135deg, rgb(70 90 130 / 28%), transparent 70%);
+}
+.studio-quick-look-chip[data-quick-look-chip="golden_hour"] {
+  background: linear-gradient(135deg, rgb(210 140 60 / 30%), transparent 70%);
+}
+.studio-quick-look-chip[data-quick-look-chip="vibrant"] {
+  background: linear-gradient(135deg, rgb(200 70 120 / 26%), transparent 70%);
+}
+.studio-quick-look-chip[data-quick-look-chip="cool"] {
+  background: linear-gradient(135deg, rgb(70 150 190 / 28%), transparent 70%);
+}
+.studio-quick-look-chip[data-quick-look-chip="black_and_white"] {
+  background: linear-gradient(135deg, rgb(160 160 160 / 28%), transparent 70%);
+}
+.studio-quick-look-chip[aria-checked="true"] {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.studio-clip[data-quick-look]:not([data-quick-look=""]) .studio-clip-thumb {
+  position: relative;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent) 75%, transparent);
+}
+.studio-clip[data-quick-look]:not([data-quick-look=""]) .studio-clip-thumb::after {
+  content: "";
+  position: absolute;
+  left: 0.3rem;
+  bottom: 0.3rem;
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 45%);
+}
+.studio-browser-item.is-active .studio-browser-thumb,
+.studio-browser-item:focus-within .studio-browser-thumb {
+  outline: 2px solid color-mix(in srgb, var(--accent) 80%, transparent);
+  outline-offset: 1px;
+}
 .studio-quick-look-chip:focus-visible {
   outline: 2px solid var(--accent, currentColor);
   outline-offset: 1px;
@@ -2537,8 +2642,7 @@ video.studio-preview-media.studio-preview-layer-b {
 }
 .studio-image-panel[data-image-mode="creative"] #inspector-image-section-hsl,
 .studio-image-panel[data-image-mode="creative"] #inspector-image-section-color-wheels,
-.studio-image-panel[data-image-mode="creative"] #inspector-image-section-advanced,
-.studio-image-panel[data-image-mode="creative"] #inspector-image-section-scopes {
+.studio-image-panel[data-image-mode="creative"] #inspector-image-section-advanced {
   display: none;
 }
 .studio-scopes-toolbar {
@@ -2588,20 +2692,17 @@ video.studio-preview-media.studio-preview-layer-b {
   max-width: 5.5rem;
   margin-inline: auto;
 }
-.studio-image-panel[data-image-mode="pro"] #inspector-image-section-scopes {
+.studio-image-panel[data-image-mode="pro"] #inspector-managed-color {
   order: 2;
 }
-.studio-image-panel[data-image-mode="pro"] #inspector-managed-color {
-  order: 3;
-}
 .studio-image-panel[data-image-mode="pro"] #inspector-image-section-hsl {
-  order: 5;
+  order: 4;
 }
 .studio-image-panel[data-image-mode="pro"] #inspector-image-section-color-wheels {
-  order: 6;
+  order: 5;
 }
 .studio-image-panel[data-image-mode="pro"] #inspector-image-section-advanced {
-  order: 7;
+  order: 6;
 }
 #inspector-image-section-scopes[data-scope-fixture-mode="1"] [data-scope-disclosure] {
   color: var(--warning, #d4a017);
@@ -4189,6 +4290,7 @@ html.is-edge-drag * {
   cursor: pointer;
 }
 .studio-clip-thumb {
+  position: relative;
   width: 2.75rem;
   height: calc(var(--studio-story-track-height) - 0.75rem);
   max-height: 3.25rem;
