@@ -4576,11 +4576,9 @@ import {
     let lookId = clip.dataset.quickLook || "";
     if (!leafActive) {
       const managed = managedGradeForClip(clip);
-      const managedPreset =
-        managed?.evaluator === "managed-sdr-v1"
-          ? managed?.grade?.extensions?.creative_preset?.id || ""
-          : "";
-      if (managedPreset) {
+      if (managed?.evaluator === "managed-sdr-v1") {
+        // Managed authority: clear stale legacy look when no creative_preset remains.
+        const managedPreset = managed?.grade?.extensions?.creative_preset?.id || "";
         clip.dataset.quickLook = managedPreset;
         lookId = managedPreset;
       }

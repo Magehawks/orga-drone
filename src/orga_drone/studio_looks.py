@@ -50,6 +50,25 @@ def look_image_adjust(look_id: str) -> ImageAdjust:
     return _LOOK_VALUES[key]
 
 
+def _look_id_from_mapping(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    key = value.strip().lower()
+    return key if key in _LOOK_VALUES else ""
+
+
+def _creative_preset_id(grade: object) -> str:
+    if not isinstance(grade, dict):
+        return ""
+    extensions = grade.get("extensions")
+    if not isinstance(extensions, dict):
+        return ""
+    preset = extensions.get("creative_preset")
+    if not isinstance(preset, dict):
+        return ""
+    return _look_id_from_mapping(preset.get("id"))
+
+
 def look_id_from_effect_settings(raw: str | None) -> str:
     try:
         parsed = json.loads(raw) if raw else {}
@@ -57,26 +76,17 @@ def look_id_from_effect_settings(raw: str | None) -> str:
         return ""
     if not isinstance(parsed, dict):
         return ""
+    grade = parsed.get("grade")
+    # Managed Color Workspace is authoritative: never revive a leftover legacy look.
+    if isinstance(grade, dict) and grade.get("evaluator") == "managed-sdr-v1":
+        return _creative_preset_id(grade)
     nested = parsed.get(LOOK_KEY)
     if isinstance(nested, dict):
-        value = nested.get("id")
-        if isinstance(value, str):
-            key = value.strip().lower()
-            if key in _LOOK_VALUES:
-                return key
-    # Managed Color Workspace stores the same Quick Look as creative_preset.
-    grade = parsed.get("grade")
-    if isinstance(grade, dict):
-        extensions = grade.get("extensions")
-        if isinstance(extensions, dict):
-            preset = extensions.get("creative_preset")
-            if isinstance(preset, dict):
-                value = preset.get("id")
-                if isinstance(value, str):
-                    key = value.strip().lower()
-                    if key in _LOOK_VALUES:
-                        return key
-    return ""
+        key = _look_id_from_mapping(nested.get("id"))
+        if key:
+            return key
+    # Incomplete / transitional documents may carry creative_preset without evaluator.
+    return _creative_preset_id(grade)
 
 
 def dump_look_id(existing: str | None, look_id: str) -> str:
