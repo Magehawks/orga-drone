@@ -30,7 +30,10 @@ function makeButton(mode) {
   };
 }
 
-function modeContext(stored, { storageThrows = false, imageHidden = true, clipHidden = true } = {}) {
+function modeContext(
+  stored,
+  { storageThrows = false, imageHidden = true, clipHidden = true } = {}
+) {
   const panel = { dataset: {}, hidden: imageHidden };
   const creative = makeButton("creative");
   const pro = makeButton("pro");
