@@ -67,6 +67,12 @@ Coding agents should read [`AGENTS.md`](AGENTS.md) first. The Studio frontend
 target modules and dependency rules are in
 [`docs/STUDIO_MODULES.md`](docs/STUDIO_MODULES.md).
 
+## Marketing videos
+
+Local trailer generation lives in [`marketing/`](marketing/README.md). It records
+the real UI against an isolated demo library and is not part of default CI.
+Regenerate with `python marketing/generate.py`.
+
 ## Tests
 
 Select local checks by risk using [`docs/PR_E2E.md`](docs/PR_E2E.md).
