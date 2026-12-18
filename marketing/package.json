@@ -1,0 +1,20 @@
+{
+  "name": "orga-drone-marketing",
+  "private": true,
+  "type": "module",
+  "description": "Local marketing video pipeline for Orga Drone. Not part of the product runtime.",
+  "scripts": {
+    "generate": "python generate.py",
+    "capture": "node capture/capture.mjs",
+    "studio": "remotion studio src/index.ts",
+    "render:trailer": "remotion render src/index.ts TrailerLandscape output/trailer-1080p.mp4",
+    "validate": "python python/validate_artifacts.py"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.242",
+    "playwright": "^1.49.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.242"
+  }
+}

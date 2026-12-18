@@ -1,0 +1,12 @@
+{
+  "name": "Orga Drone",
+  "tagline": "Your flights. Your footage. Your stories.",
+  "localFirst": "Local-first. No subscription.",
+  "windowsEdition": "Ready-to-run Windows edition from €12.",
+  "website": "https://github.com/Magehawks/orga-drone",
+  "download": "https://magehawks.itch.io/orga-drone",
+  "accent": "#ff9f0a",
+  "background": "#07090b",
+  "text": "#f4f1ea",
+  "muted": "#b7b1a6"
+}

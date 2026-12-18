@@ -85,3 +85,11 @@ releases/**/*.zip
 !media/*.PNG
 !media/*.WEBP
 !media/*.GIF
+
+# Marketing video pipeline (generated locally; never commit private media)
+marketing/node_modules/
+marketing/work/
+marketing/output/
+marketing/public/captures/
+marketing/public/generated/
+marketing/.remotion/

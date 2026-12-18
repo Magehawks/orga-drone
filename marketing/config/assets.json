@@ -1,0 +1,47 @@
+{
+  "footage": [
+    {
+      "id": "aerial-valley",
+      "filename": "aerial-valley.mp4",
+      "url": "https://cdn.pixabay.com/video/2023/05/03/161528-823973264_large.mp4",
+      "page": "https://pixabay.com/videos/mountain-landscape-drone-aerial-161528/",
+      "title": "Green river valley and snowcapped mountains",
+      "creator": "swistakens",
+      "license": "Pixabay Content License"
+    },
+    {
+      "id": "alpine-flyover",
+      "filename": "alpine-flyover.mp4",
+      "url": "https://cdn.pixabay.com/video/2020/03/23/34139-400954139_large.mp4",
+      "page": "https://pixabay.com/videos/drone-aerial-flyover-forest-34139/",
+      "title": "Drone video over an autumn alpine valley",
+      "creator": "cwiela",
+      "license": "Pixabay Content License"
+    },
+    {
+      "id": "autumn-valley",
+      "filename": "autumn-valley.mp4",
+      "url": "https://cdn.pixabay.com/video/2020/03/18/33906-400217260_large.mp4",
+      "page": "https://pixabay.com/videos/mountain-aerial-view-drone-autumn-33906/",
+      "title": "Autumn mountain valley aerial",
+      "creator": "newarta",
+      "license": "Pixabay Content License"
+    },
+    {
+      "id": "ridge",
+      "filename": "ridge.mp4",
+      "url": "https://cdn.pixabay.com/video/2023/07/29/173735-849839077_large.mp4",
+      "page": "https://pixabay.com/videos/aerial-view-drone-mountain-ridge-173735/",
+      "title": "Ha Giang mountain ridge aerial video",
+      "creator": "Quankawa",
+      "license": "Pixabay Content License"
+    }
+  ],
+  "music": {
+    "filename": "cinematic-dark.mp3",
+    "url": "https://cdn.pixabay.com/audio/2022/05/27/audio_1808fbf07a.mp3",
+    "title": "Cinematic dark ambient (Pixabay)",
+    "license": "Pixabay Content License",
+    "note": "Used only as trailer underscore. Fallback is original generated music."
+  }
+}

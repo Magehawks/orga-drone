@@ -278,4 +278,5 @@ boundary for a future separate MCP adapter; no MCP server or provider connectivi
 - Decisions: `docs/decisions/`
 - Packaging: `packaging/README.md`
 - Pull-request journey check: `docs/PR_E2E.md`
+- Marketing video pipeline: `marketing/README.md`
 - Agent summary: `AGENTS.md`
